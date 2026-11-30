@@ -3,6 +3,7 @@
 // The runtime requires a stable release strictly newer than this baseline.
 // Artifact downloads may remain pinned independently for reproducible CI runs.
 const MINIMUM_VERSION = '2.1.263';
+const LINUX_RELEASE = '2.1.322';
 
 function components(version) {
   if (typeof version !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) return null;
@@ -24,4 +25,4 @@ function parseVersionOutput(output, minimum = MINIMUM_VERSION) {
   return match && isSupportedVersion(match[1], minimum) ? match[1] : null;
 }
 
-module.exports = { MINIMUM_VERSION, isSupportedVersion, parseVersionOutput };
+module.exports = { MINIMUM_VERSION, LINUX_RELEASE, isSupportedVersion, parseVersionOutput };

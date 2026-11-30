@@ -77,8 +77,11 @@ async function synthetic({ native = false, defaultRoot = false, tier = 'max' } =
   let migrationVersion = 14;
   if (native) {
     try {
-      const digest = crypto.createHash('sha256').update(await fs.readFile(executable)).digest('hex');
-      if (digest === '345996b4bdbae21d817f750fae2f34cbf8d81224a5444c78136091d121beb298') migrationVersion = 15;
+      const hash = crypto.createHash('sha256');
+      for await (const chunk of syncFs.createReadStream(executable)) hash.update(chunk);
+      const digest = hash.digest('hex');
+      if (['345996b4bdbae21d817f750fae2f34cbf8d81224a5444c78136091d121beb298',
+        'bfb3703ad5380242328459bc62ada4bde8ae7ba57c6e1eeadb9c00e08874c478'].includes(digest)) migrationVersion = 15;
     } catch (error) { if (error.code !== 'ENOENT') { await base.close(); throw error; } }
   }
   const parentEnv = base ? { ...base.env } : {
@@ -86,6 +89,7 @@ async function synthetic({ native = false, defaultRoot = false, tier = 'max' } =
     SystemRoot: path.join(root, 'Windows'), Path: 'synthetic-unrelated-path',
   };
   delete parentEnv.CLAUDE_CONFIG_DIR;
+  const platform = native ? process.platform : 'win32';
   const api = internals();
   const reads = [], stats = [], calls = [];
   const registered = emptyRegistry();
@@ -125,8 +129,9 @@ async function synthetic({ native = false, defaultRoot = false, tier = 'max' } =
       return syncFs.readFileSync(p, encoding);
     },
   };
-  const deps = { ...api.private.production, fs: checkedFs, syncFs: checkedSyncFs, platform: 'win32', homedir: () => root,
+  const deps = { ...api.private.production, fs: checkedFs, syncFs: checkedSyncFs, platform, homedir: () => root,
     ancestorBoundary: root, descriptorRoot: path.join(root, 'descriptor-fallback'), systemRoots: () => [managed],
+    linuxSystemRoots: () => [managed], isWsl: () => false,
     registry: async () => structuredClone(registered), endpoint: base?.base || 'https://api.anthropic.com',
     transportEnv: base ? { HTTP_PROXY: base.base, HTTPS_PROXY: base.base, ALL_PROXY: base.base, NO_PROXY: '127.0.0.1,localhost' } : undefined,
     execute: async (command, args, options) => {
@@ -195,7 +200,7 @@ async function synthetic({ native = false, defaultRoot = false, tier = 'max' } =
       child.stdin.end(input);
     });
   }
-  return { root, config, project, appdata, managed, globalFile, executable, parentEnv, api, deps, reads, stats, calls, registered,
+  return { root, config, project, appdata, managed, globalFile, executable, parentEnv, api, deps, reads, stats, calls, registered, platform,
     json, text, login, base, runPrepared,
     async allowGlobal(file) {
       const filename = allowed(file);

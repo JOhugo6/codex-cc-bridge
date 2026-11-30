@@ -7,6 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { ClaudeBackend, parseResult } = require('../lib/claude-backend');
 const { fixture, TestBackend } = require('./helpers');
+const nativePlatform = ['linux', 'win32'].includes(process.platform);
 
 // Functional IO assertions must allow hosted Windows cold supervisor startup.
 // Tests of timeout/cancellation keep their explicit, shorter deadlines below.
@@ -47,7 +48,7 @@ test('permission denials remain visible in the result', async t => {
   assert.equal(out.permission_denials[0].tool_name, 'Bash');
 });
 
-test('timeout terminates Claude and its detached descendants on Windows', { skip: process.platform !== 'win32' }, async t => {
+test('timeout terminates Claude and its detached descendants', { skip: !nativePlatform }, async t => {
   const { cwd, settings } = await fixture(t);
   await assert.rejects(setup(settings, 'hang', 5000).run(input(cwd)), { code: 'CLAUDE_TIMEOUT' });
   const pids = JSON.parse(await fs.readFile(path.join(cwd, 'pids.json'), 'utf8'));
@@ -70,7 +71,7 @@ test('result parsing does not confuse assistant text or multiple result events w
   assert.throws(() => parseResult('{"type":"result","is_error":true,"api_error_status":401}', 'x'), { code: 'CLAUDE_AUTH_FAILED' });
 });
 
-test('force-killing the bridge owner also terminates Claude and detached descendants', { skip: process.platform !== 'win32', timeout: 20000 }, async t => {
+test('force-killing the bridge owner also terminates Claude and detached descendants', { skip: !nativePlatform, timeout: 20000 }, async t => {
   const { cwd } = await fixture(t);
   const worker = spawn(process.execPath, [path.join(__dirname, 'backend-worker.js'), cwd], { windowsHide: true, stdio: 'ignore' });
   t.after(() => worker.kill());
@@ -81,7 +82,7 @@ test('force-killing the bridge owner also terminates Claude and detached descend
     catch { await new Promise(resolve => setTimeout(resolve, 50)); }
   }
   assert.ok(pids, 'Subprocess fixture did not start');
-  worker.kill();
+  worker.kill('SIGKILL');
   while (Date.now() < deadline) {
     const alive = pids.some(pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
     if (!alive) return;

@@ -85,11 +85,60 @@ smazáním živého locku. Celý starý `.claude.json`/TOML nikdy nekopíruj př
 Mezi PC nepřenášej credentials, nativní sessions ani absolutní registraci; proveď
 místní instalaci a samostatné legitimní přihlášení na každém PC.
 
+## Linux a WSL2
+
+V Linuxu spusť `node install.js --target codex`, `--target claude` nebo
+`--target both`. `node install.js --help` vypíše všechny volby. Ve WSL2 použij
+linuxový Node, linuxový Claude Code, vlastní přihlášení uvnitř distribuce a
+`working_dir` ve formátu `/home/user/project`. Server, skill a stav ulož do
+linuxového profilu. Linuxový dohled vyžaduje `/usr/bin/python3` 3.7+ a `/proc`
+s údaji o potomcích procesů. Dohled zahrnuje linuxové potomky. Windows procesy
+spuštěné přes WSL interop řídí hostitelský systém. Přihlášení spravuje Claude Code.
+
+Před úlohou runtime ověřuje spravované zdroje v `/etc/claude-code`. Ve WSL může
+Claude Code načítat i politiku Windows, pokud správce zapnul
+[`wslInheritsWindowsSettings`](https://code.claude.com/docs/en/settings-reference#wslinheritswindowssettings).
+Pokud bridge přítomnost nebo obsah účinné politiky nedokáže ověřit, preflight
+úlohu odmítne. Nástroj `claude_status` pro místní stav zůstává dostupný.
+
+Linuxová kontrola v CI používá ověřenou oficiální binárku **2.1.322 x64** a
+syntetické profily na loopbacku. Postup místní kontroly ze zdrojové složky:
+
+```bash
+npm --prefix bridge ci --ignore-scripts --no-audit --no-fund
+npm --prefix bridge run test:linux:unit
+npm --prefix bridge run test:linux:installer
+npm --prefix bridge run doctor
+mkdir -p .test-output
+node bridge/ci/provision-native.js --output "$PWD/.test-output/native-linux-322"
+NATIVE_CONTRACT_CLAUDE_EXE="$PWD/.test-output/native-linux-322/claude" \
+  npm --prefix bridge run test:linux:native
+```
+
+Cílová složka pro binárku musí být nová. Pro kontrolu skutečného přihlášení spusť zvlášť
+`npm --prefix bridge run doctor -- --native --cwd /absolutni/cesta`. Pro ověření
+dvou živých tahů a obnovy relace použij výslovné
+`npm --prefix bridge run smoke -- --live`. Živý test použije uložené přihlášení,
+spotřebuje kvótu a zanechá nativní transcript. Podmínky platí i na Windows s
+`npm.cmd` a absolutní cestou pro Windows.
+
+### Rozsah ověření z 30. listopadu 2026
+
+- WSL2 x64 s linuxovým Claude Code **2.1.322** a Node **20.20.0 / 24.12.0**.
+  Prošly jednotkové a instalační testy, syntetické tahy a obnovení relací přes
+  MCP i kontrola politiky Team s lokálním serverem.
+- Nativní Windows x64 s Claude Code **2.1.268** a oběma verzemi Node. Prošly
+  přímé nativní testy CLI a testy instalačních pomocníků. Místní požadavek
+  na podepsané PowerShell skripty zabránil úplné kontrole Windows diagnostiky
+  a instalátoru. Diagnostika selhává stejně i na původní revizi.
+- Hostované Ubuntu a Windows v GitHub Actions ani živý smoke s uživatelským
+  přihlášením v tomto ověření neběžely.
+
 ## Konfigurace dítěte
 
 | Proměnná | Význam / výchozí hodnota |
 |---|---|
-| `CLAUDE_BRIDGE_COMMAND` | Absolutní nativní `.exe`; instalátor najde místní `claude.exe`. Runtime default na Windows je `~/.local/bin/claude.exe`. Žádné `.cmd/.bat/.ps1` shimy. |
+| `CLAUDE_BRIDGE_COMMAND` | Absolutní cesta k nativní binárce. Výchozí hodnota na Windows je `~/.local/bin/claude.exe`. Na Linuxu se `claude` vyhledá v PATH nebo v `~/.local/bin`. |
 | `CLAUDE_BRIDGE_STATE_DIR` | Bridge stav; default `$CODEX_HOME/state/claude-bridge` nebo `~/.codex/state/claude-bridge`. |
 | `CLAUDE_BRIDGE_CONFIG_DIR` | Pouze explicitní existující profil dítěte. Bez ní standardní `~/.claude`, počáteční child `CLAUDE_CONFIG_DIR` je vynechané. |
 | `CLAUDE_BRIDGE_MODEL` | `opus` → `claude-opus-5[1m]`; nezávislé na aliasu/modelu rodiče. |
@@ -170,7 +219,7 @@ kontroly se startem task procesu.
 
 | Kód | Bezpečný další postup |
 |---|---|
-| `NATIVE_PLATFORM`, `NATIVE_COMPATIBILITY` | Ověř Windows a stabilní verzi > 2.1.263 (číselné porovnání); musí projít také kontrola CLI flags a profilu. |
+| `NATIVE_PLATFORM`, `NATIVE_COMPATIBILITY` | Ověř podporovaný systém a verzi. Windows vyžaduje stabilní verzi > 2.1.263, Linux přesně 2.1.322. Musí projít také kontrola CLI přepínačů a profilu. |
 | `NATIVE_MODEL` | Použij podporovaný katalog; existující model nepřepisuj. |
 | `NATIVE_ROOT`, `NATIVE_INPUT` | Ověř absolutní existující root/cwd/executable, NFC a shodný home. Neopravuj namespace normalizací. |
 | `NATIVE_SOURCE` | Zkontroluj podporovanost/čitelnost settings, bez zveřejňování jejich obsahu. |
@@ -485,10 +534,10 @@ npm.cmd --prefix bridge run test:native
 npm.cmd --prefix bridge run test:installer
 ```
 
-Explicitní seznamy souborů jsou kompatibilní s Windows/Node20, bez shell globů.
-Úplný suite vyžaduje Windows, oba PowerShell shelly, .NET Framework compiler a
-**skutečné Claude 2.1.263**. Prerequisite test selže při chybějících shellech místo
-akceptace přeskočených installer testů. Native suites ověřují verzi/flags, používají
+Explicitní seznamy souborů jsou kompatibilní s Windows/Node 20 bez shell globů.
+Úplná Windows sada vyžaduje oba PowerShell shelly, .NET Framework compiler a
+nativní Claude Code **vyšší než 2.1.263**. Windows CI používá **2.1.268**.
+Při chybějícím PowerShellu test předpokladů selže. Native suites ověřují verzi/flags, používají
 disposable syntetické home/config/project profily, loopback a ancillary deny
 proxy; žádné reálné credentials ani modelové služby. Testovací API-key či fallback
 negativní/pozitivní controls nejsou podpora těchto režimů ve veřejném runtime.
@@ -548,10 +597,10 @@ podskupiny je zahrnují. Žádný živý smoke ani automatický login.
 CI-only downloader, nikoli instalátor nebo veřejná konfigurace bridge. Rodič
 výstupního adresáře musí existovat, výstupní adresář ještě nesmí existovat.
 Stahuje přímo executable, takže není potřeba rozbalování archivu. Přijaté bajty
-mají pevný limit/velikost a SHA256; soubor `claude.exe` vznikne přejmenováním až
+mají pevnou velikost a SHA-256. Soubor `claude.exe` nebo `claude` vznikne přejmenováním až
 po úspěšném ověření. Helper nikdy nic nespouští. Při chybě uklidí jen právě
 vytvořený vlastní adresář; existující cíl odmítne a zachová. Celkový download limit
-je 120 s, bez retry a bez fallbacku. Podpora provisioning helperu: Windows x64.
+je 120 s. Provisioner podporuje Windows x64 a Linux x64.
 
 CI pin 2.1.268 doložený 2026-09-11 (runtime přijímá stabilní verze > 2.1.263):
 
@@ -561,7 +610,14 @@ CI pin 2.1.268 doložený 2026-09-11 (runtime přijímá stabilní verze > 2.1.2
 - SHA256 **`1e472bcfd49449e73ef76698c87f6583055aeb88dc41ca190a9c12c6791b5eea`**.
 - [Detached manifest signature](https://downloads.claude.ai/claude-code-releases/2.1.268/manifest.json.sig) byla ověřena odděleně s [oficiálním klíčem](https://downloads.claude.ai/keys/claude-code.asc), fingerprint **`31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`**, porovnaným s [oficiální dokumentací](https://code.claude.com/docs/en/setup#binary-integrity-and-code-signing).
 
-PR gate používá provisioner z base commitu. Pokud base stále připíná 2.1.263,
+Linux CI pin **2.1.322 x64** vychází z [podepsaného manifestu](https://downloads.claude.ai/claude-code-releases/2.1.322/manifest.json).
+[Binárka](https://downloads.claude.ai/claude-code-releases/2.1.322/linux-x64/claude)
+má **341914128 bajtů** a SHA-256
+**`bfb3703ad5380242328459bc62ada4bde8ae7ba57c6e1eeadb9c00e08874c478`**.
+Ověření [podpisu manifestu](https://downloads.claude.ai/claude-code-releases/2.1.322/manifest.json.sig)
+prošlo se stejným klíčem Anthropic.
+
+Windows PR gate používá provisioner z base commitu. Pokud base stále připíná 2.1.263,
 nejprve je potřeba začlenit samostatnou změnu CI artefaktu na 2.1.268 a aktualizovat
 větev s runtime změnou; jinak nový požadavek > 2.1.263 správně odmítne starý artefakt.
 Push build výsledného commitu používá jeho aktualizovaný provisioner.

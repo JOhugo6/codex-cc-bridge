@@ -22,14 +22,17 @@ review/testing. See [the runbook](docs/runbook.md#reliability-47).
 
 ## Supported prerequisites
 
-- Windows; Node.js **20+** (test matrix: **20.20.0 / 24.12.0**).
-- Installer: Windows PowerShell **5.1** or PowerShell **7**. The native supervisor
+- Windows x64 or Linux x64, including WSL2. Node.js **20+** (test matrix **20.20.0 / 24.12.0**).
+- The Windows installer requires PowerShell **5.1** or **7**. The native supervisor
   requires Windows PowerShell 5.1; the complete test suite requires **both** shells
   and the .NET Framework C# compiler.
-- Actual native **Claude Code > 2.1.263**, `claude.exe` on PATH for installation.
-  Versions are compared numerically; older versions, 2.1.263 and prereleases are rejected.
-  Newer versions must also pass CLI, saved-login, and account-policy checks. Shell shims
-  and non-Windows native inference are unsupported.
+- Linux process supervision requires `/usr/bin/python3` **3.7+** and Linux `/proc`
+  with child process information. Run Node and Claude inside the distribution on WSL.
+- Native **Claude Code**. Windows requires a stable release **newer than 2.1.263**,
+  with `claude.exe` on PATH for installation. The Linux contract requires exactly
+  **2.1.322** and looks for a native x64 ELF `claude` on PATH or in `~/.local/bin`.
+  Both platforms require checks for CLI compatibility, saved login and account policy.
+  [WSL details](docs/runbook.md#linux-a-wsl2)
 - An existing **saved Pro, Max, or Team first-party claude.ai login** on this PC.
   Team uses the existing Claude login and must pass organization-policy checks.
   Gateway, Enterprise, unknown account types, API-key and environment-OAuth
@@ -53,6 +56,12 @@ before choosing editing/command grants.
 git clone https://github.com/JOhugo6/codex-cc-bridge.git
 cd codex-cc-bridge
 .\install.ps1 -Target Claude
+```
+
+```bash
+# Linux or WSL2 from the same checkout
+node install.js --target claude
+node install.js --help
 ```
 
 This installs **one shared parent registration** named `claude_bridge` using native
@@ -87,6 +96,10 @@ install locally and establish the native login separately on each PC.
 it is **not a dry run**. Updates protect owned files/registrations and retain
 narrow backups. Collisions refuse; incomplete rollback preserves concurrent
 writes and a recovery backup. Do not restore a whole old config over current data.
+
+The Linux flags `--target codex|claude|both`, `--native-config-root`, and
+`--skip-register` match the Windows options. Supply an absolute `working_dir`
+for the local system, such as `/home/user/projects/app`.
 
 ## Model, permissions and continuity
 
@@ -134,7 +147,7 @@ A failure after the submission callback is `uncertain`. Use `claude_status`;
 never automatically retry, delete state or create a replacement conversation.
 Bridge state and native local transcripts are both needed for continuity and may
 contain sensitive task/results. Default timeout is 900 s; Codex gets 60 s extra.
-Windows Job supervision handles child/descendant cleanup on timeout/disconnect.
+The process supervisor cleans up descendants on timeout, disconnect, and bridge exit.
 
 ## Diagnostics and tests
 
@@ -166,12 +179,14 @@ The specifically native-ignored settings env entry may remain unchanged; the
 launch-environment control stays prohibited. Operational verification requires
 an actual `claude_turn` on the intended profile; synthetic tests do not replace it.
 
-`npm test` explicitly enumerates every maintained offline suite, including native
+On Windows, `npm test` explicitly enumerates offline suites, including native
 characterization/integration and installer tests; no shell globs or live smoke.
 `test:unit`, `test:native`, `test:installer` expose subsets. Missing native/Windows/
 PowerShell prerequisites are failures, not successful skips. Synthetic transport
 proof is neither live entitlement proof nor an OS sandbox. Suite files run
 sequentially; intentional concurrency cases remain in the suites.
+On Linux use `test:linux:unit`, `test:linux:installer`, and `test:linux:native`.
+[Linux verification steps](docs/runbook.md#linux-a-wsl2)
 
 **Historical Node20 installer blocker:** the earlier fixture hardlinked its running
 Node 20.20.0 executable and failed cleanup with `EPERM`; that aggregate was not
@@ -179,12 +194,13 @@ PASS. Package B4 owns the repair and its independent checks. Until the final
 current-source aggregate verifies it, do not infer full Node20 compatibility from
 C2's non-installer tests. This is separate from unresolved reliability item 47.
 
-CI has Windows Node20/24 jobs and real pinned native provisioning. The CI-only
+CI tests Windows and Linux on Node 20 and 24. The CI-only
 `bridge/ci/provision-native.js` downloads official Windows x64 **2.1.268**, checks
 its fixed size/SHA256 before publishing the executable, then CI checks the native
 version/flags in a disposable synthetic profile. HTTPS only, no redirects, latest,
-repository-variable binary or login. PRs use the **trusted base commit's** helper,
+repository-variable binary or login. The Windows PR job uses the **trusted base commit's** helper,
 not fork/head provisioning code; that helper must first exist on the base branch.
+The Linux job pins **2.1.322 x64** and also checks its SHA-256 before testing.
 Missing artifact/network/base helper fails the gate, not a successful skip.
 [Provenance, checksum and setup](docs/runbook.md#native-ci-provisioning).
 No hosted workflow run is implied by local tests or workflow authoring.

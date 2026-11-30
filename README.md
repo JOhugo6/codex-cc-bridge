@@ -8,7 +8,7 @@ s nástroji `claude_turn` a `claude_status`. Každá konverzace má vlastní trv
 nativní Claude session. Nejde o rodičovský nástroj **Agent**, `spawn_agent` ani
 Agent Teams; změna provideru rodiče nezmění jeho nativní agenty na Anthropic.
 
-Cesta je rodič → skill/MCP nástroj → lokální Node server → hlídaný `claude.exe`
+Cesta je rodič → skill/MCP nástroj → lokální Node server → hlídaný `claude` nebo `claude.exe`
 → uložené first-party přihlášení. Text jde přes UTF-8 stdin, první tah
 použije `--session-id`, další `--resume`. Úlohy běží s `bypassPermissions`,
 plnými nativními nástroji a MCP servery/hooks z nativního Claude profilu.
@@ -21,14 +21,16 @@ Podrobnosti v [runbooku](docs/runbook.md#reliability-47).
 
 ## Podporované prostředí
 
-- Windows a Node.js **20+**; testovací matice **20.20.0 / 24.12.0**.
-- Instalátor: Windows PowerShell **5.1** nebo PowerShell **7**. Nativní supervisor
+- Windows x64 nebo Linux x64 včetně WSL2. Node.js **20+**, testovací matice **20.20.0 / 24.12.0**.
+- Na Windows instalátor vyžaduje PowerShell **5.1** nebo **7**. Nativní supervisor
   potřebuje Windows PowerShell 5.1. Úplné testy vyžadují **oba** shelly a C# compiler
   z .NET Frameworku.
-- Skutečný nativní **Claude Code > 2.1.263**, při instalaci `claude.exe` v PATH.
-  Verze se porovnávají číselně; starší verze, 2.1.263 a prerelease se odmítají.
-  Novější verze musí projít i kontrolou CLI, přihlášení a politik účtu. Shellové shimy
-  a nativní inference mimo Windows nejsou podporované.
+- Na Linuxu dohled nad procesy vyžaduje `/usr/bin/python3` **3.7+** a linuxové `/proc`
+  s informacemi o potomcích. Ve WSL instaluj a spouštěj Node i Claude uvnitř distribuce.
+- Nativní **Claude Code**. Na Windows musí být stabilní verze **vyšší než 2.1.263**
+  a `claude.exe` v PATH pro instalaci. Linuxový kontrakt vyžaduje přesně **2.1.322**
+  a hledá nativní ELF x64 `claude` v PATH nebo `~/.local/bin`. Na obou systémech musí
+  projít kontrola CLI, přihlášení a politik účtu. [Podrobnosti pro WSL](docs/runbook.md#linux-a-wsl2)
 - Existující **uložené Pro/Max nebo Team first-party claude.ai přihlášení** na daném PC.
   Team používá stejné přihlášení jako Claude a musí projít kontrolou organizačních
   politik. Gateway, Enterprise, neznámé typy účtů, API key a OAuth předané prostředím
@@ -52,6 +54,12 @@ permission policy.
 git clone https://github.com/JOhugo6/codex-cc-bridge.git
 cd codex-cc-bridge
 .\install.ps1 -Target Claude
+```
+
+```bash
+# Linux nebo WSL2 ze stejné zdrojové složky
+node install.js --target claude
+node install.js --help
 ```
 
 Vznikne **jedna sdílená rodičovská registrace** `claude_bridge` přes nativní
@@ -85,6 +93,10 @@ nativní sessions ani absolutní MCP registraci; instaluj a přihlašuj se samos
 **není to dry run**. Aktualizace chrání spravované soubory/registrace a ponechává
 úzké zálohy. Kolize odmítne. Neúplný rollback zachová souběžné zápisy a recovery
 zálohu; neobnovuj celý starý config přes aktuální data.
+
+Na Linuxu odpovídají `--target codex|claude|both`, `--native-config-root` a
+`--skip-register` stejným volbám ve Windows. Použij místní profil a absolutní cestu
+ve formátu daného systému, například `/home/user/projects/app` pro `working_dir`.
 
 ## Model, oprávnění a kontinuita
 
@@ -130,7 +142,7 @@ snapshot (při selhání obnovy zůstane konzervativní `pending`). Selhání po
 callbacku je `uncertain`. Použij `claude_status`, automaticky neopakuj úlohu,
 nemaž stav a nezakládej náhradní konverzaci. Bridge stav i lokální nativní
 transcripty jsou nutné pro kontinuitu a mohou obsahovat citlivá zadání/výsledky.
-Timeout je 900 s, Codex má 60 s navíc; Windows Job supervisor zajišťuje úklid
+Timeout je 900 s, Codex má 60 s navíc. Správce procesů zajišťuje úklid
 podřízeného procesu a potomků při timeoutu/odpojení.
 
 ## Diagnostika a testy
@@ -163,12 +175,14 @@ tvary. Konkrétní nativně ignorovaná settings env položka může zůstat bez
 ve spouštěcím prostředí se dál odmítá. Provozní ověření vyžaduje skutečný
 `claude_turn` na zamýšleném profilu; syntetické testy jej nenahrazují.
 
-`npm test` explicitně zahrnuje všechny udržované offline suites včetně nativní
+Na Windows `npm test` explicitně zahrnuje offline suites včetně nativní
 charakterizace/integrace a instalátoru, bez shell globů a živého smoke.
 `test:unit`, `test:native`, `test:installer` jsou dílčí skupiny. Chybějící native/
 Windows/PowerShell předpoklady znamenají selhání, nikoli úspěšné přeskočení.
 Syntetický transport není live entitlement důkaz ani OS sandbox. Soubory suites
 běží sekvenčně; záměrné souběžné scénáře zůstávají uvnitř testů.
+Na Linuxu se používají `test:linux:unit`, `test:linux:installer` a `test:linux:native`.
+[Postup pro Linux](docs/runbook.md#linux-a-wsl2)
 
 **Historický Node20 installer blocker:** dřívější fixture vytvořila hardlink
 běžícího Node 20.20.0 a úklid selhal s `EPERM`; tento aggregate nebyl PASS. Opravu
@@ -176,12 +190,13 @@ a nezávislé kontroly vlastní balík B4. Dokud ji nepotvrdí závěrečný agg
 aktuálních zdrojů, non-installer testy C2 nejsou plná Node20 kompatibilita.
 Jde o jiný problém než neuzavřená reliability 47.
 
-CI má Windows Node20/24 jobs a skutečný pinovaný native provisioning. Pomocník
+CI testuje Windows a Linux s Node 20 a 24. Pomocník
 `bridge/ci/provision-native.js` stáhne oficiální Windows x64 **2.1.268**, ověří
 pevnou velikost/SHA256 před zpřístupněním executable a CI následně ověří verzi/flags
 v disposable syntetickém profilu. Jen HTTPS, bez redirectů, latest, binárky z
-repository variables nebo loginu. PR používá pomocník z **důvěryhodného base
+repository variables nebo loginu. Windows PR job používá pomocník z **důvěryhodného base
 commitu**, nikoli fork/head kód; pomocník musí nejprve existovat na base větvi.
+Linux job připíná **2.1.322 x64** a ověřuje jeho SHA-256 také před testovacími kroky.
 Chybějící artefakt/síť/base helper gate odmítne, nejde o úspěšný skip.
 [Provenience, checksum a setup](docs/runbook.md#native-ci-provisioning).
 Lokální testy nebo vytvoření workflow neznamenají spuštění hosted CI.

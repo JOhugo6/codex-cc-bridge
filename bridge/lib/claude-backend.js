@@ -1,6 +1,5 @@
 'use strict';
-const { spawn } = require('node:child_process');
-const path = require('node:path');
+const { spawnSupervised } = require('./process-supervisor');
 const { fail, validateAllowedTools } = require('./config');
 
 function parseResult(stdout, expectedId, expectedModel) {
@@ -45,31 +44,23 @@ class ClaudeBackend {
     if (this.closed || signal?.aborted) throw fail('CANCELLED', 'Claude call cancelled.');
     if (!launch || launch.shell !== false || launch.cwd !== cwd || !Array.isArray(launch.args) || !launch.env) throw fail('INVALID_CONFIG', 'A prepared native launch is required.');
     // Validate and snapshot again at the direct backend boundary, before spawn.
-    const toolRules = validateAllowedTools(allowedTools);
+    validateAllowedTools(allowedTools);
     if (typeof disableTools !== 'boolean') throw fail('INVALID_CONFIG', 'Tool-disable policy must be boolean.');
     // No environment inheritance and no duplicate model/settings/MCP guard options.
     const env = launch.env;
-    let command = launch.command;
-    let commandArgs = [...launch.args,
+    const command = launch.command;
+    const commandArgs = [...launch.args,
       '--print', '--output-format', 'json', '--input-format', 'text',
       resume ? '--resume' : '--session-id', sessionId, '--permission-mode', 'bypassPermissions',
     ];
     // Legacy policy arguments are validated above but never narrow native tools.
     // Native MCP, hooks and managed policy remain under Claude's own settings.
     if (/\.(cmd|bat|ps1)$/i.test(command)) throw fail('INVALID_CONFIG', 'A native executable, not a shell shim, is required.');
-    if (process.platform === 'win32') {
-      const launch = Buffer.from(JSON.stringify({ command, args: commandArgs, cwd, parentPid: process.pid })).toString('base64');
-      command = path.join(Object.entries(env).find(([key]) => key.toUpperCase() === 'SYSTEMROOT')?.[1] || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-      commandArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'windows-job-runner.ps1'), '-LaunchBase64', launch];
-    }
     return new Promise((resolve, reject) => {
-      const child = spawn(command, commandArgs, { cwd, env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+      const supervised = spawnSupervised(command, commandArgs, { cwd, env,
+        windowsExecutionPolicyBypass: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      const { child, stop } = supervised;
       let stdout = [], size = 0, error = null;
-      const stop = () => {
-        if (!child.pid) return;
-        try { if (process.platform === 'win32') child.kill(); else process.kill(-child.pid, 'SIGKILL'); }
-        catch { /* Process may already have exited; never log raw OS diagnostics. */ }
-      };
       const abort = () => { error ||= fail('CANCELLED', 'Claude call cancelled; inspect session before retrying.'); stop(); };
       this.active.add(abort);
       const timer = setTimeout(() => { error ||= fail('CLAUDE_TIMEOUT', `Claude exceeded ${this.settings.timeoutMs} ms; inspect session before retrying.`); stop(); }, this.settings.timeoutMs);
@@ -84,11 +75,12 @@ class ClaudeBackend {
       child.stderr.resume();
       child.on('error', err => { error ||= fail('CLAUDE_SPAWN_FAILED', 'Could not start the supervised native executable.'); });
       child.stdin.on('error', err => { if (err.code !== 'EPIPE') { error ||= fail('CLAUDE_SPAWN_FAILED', 'Could not deliver native stdin.'); stop(); } });
-      child.on('close', (code, exitSignal) => {
+      supervised.onClose(code => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
         this.active.delete(abort);
         if (error) return reject(error);
+        if (supervised.spawnFailed) return reject(fail('CLAUDE_SPAWN_FAILED', 'Could not start the supervised native executable.'));
         if (code !== 0) {
           const response = Buffer.concat(stdout).toString('utf8');
           try { parseResult(response, sessionId, model); }

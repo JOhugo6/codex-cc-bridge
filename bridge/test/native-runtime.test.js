@@ -278,7 +278,7 @@ test('registry query adapter uses all four locations, documented Settings value,
   let called = false;
   await p.registrySettings({ SYSTEMROOT: 'C:\\synthetic\\Windows' }, async (command, args) => {
     called = true;
-    assert.ok(path.isAbsolute(command));
+    assert.ok(path.win32.isAbsolute(command));
     assert.ok(args.includes('-NoProfile') && args.includes('-NonInteractive'));
     assert.ok(!args.includes('-ExecutionPolicy'));
     const script = args.at(-1);
@@ -463,7 +463,7 @@ test('production system-root resolution inventories documented and environment-r
   const roots = p.systemRoots({ SYSTEMROOT: 'D:/Windows', PROGRAMFILES: 'D:/Programs',
     PROGRAMW6432: 'D:/Programs64', 'PROGRAMFILES(X86)': 'D:/Programs32' });
   for (const target of ['C:/Program Files/ClaudeCode', 'D:/Program Files/ClaudeCode', 'D:/Programs/ClaudeCode',
-    'D:/Programs64/ClaudeCode', 'D:/Programs32/ClaudeCode']) assert.ok(roots.includes(path.normalize(target)));
+    'D:/Programs64/ClaudeCode', 'D:/Programs32/ClaudeCode']) assert.ok(roots.includes(path.win32.normalize(target)));
   assert.equal(roots.length, new Set(roots).size);
   assert.ok(roots.every(p => !p.includes('ProgramData')));
 });

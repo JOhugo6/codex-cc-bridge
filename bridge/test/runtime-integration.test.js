@@ -68,8 +68,7 @@ test('backend snapshots indexed primitive rules without executing an overridden 
   const result = backend.run({ launch: fakeLaunch(f.cwd, MODEL), cwd: f.cwd, model: MODEL, message: 'only stdin',
     sessionId: 'expected', permissionMode: 'dontAsk', allowedTools, resume: false });
   assert.ok(observed, 'validation must not introduce an asynchronous spawn gap');
-  const args = process.platform === 'win32'
-    ? JSON.parse(Buffer.from(observed.args.at(-1), 'base64')).args : observed.args;
+  const { args } = observed;
   assert.ok(!args.includes('--allowedTools'));
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'bypassPermissions');
   assert.equal((await result).reply, 'ok');
@@ -509,6 +508,29 @@ test('cancellation while pending but before prepared.launch restores ready witho
   assert.equal((await f.bridge.status('integration')).status, 'ready');
 });
 
+test('bridge passes request cancellation to the in-flight native preflight before persisting a turn', async t => {
+  const f = await fixture(t);
+  const controller = new AbortController();
+  let start;
+  const started = new Promise(resolve => { start = resolve; });
+  const runtime = () => ({
+    preflight({ signal }) {
+      assert.equal(signal, controller.signal);
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(Object.assign(new Error('cancelled'), { code: 'CANCELLED' })), { once: true });
+        start();
+      });
+    },
+  });
+  const bridge = new ClaudeBridge({ run: () => assert.fail('cancelled preflight submitted') }, f.settings, runtime);
+  const turn = bridge.turn(first(f.cwd), controller.signal);
+  const failed = assert.rejects(turn, reject('CANCELLED'));
+  await Promise.race([started, failed]);
+  controller.abort();
+  await failed;
+  assert.equal(await bridge.store.load('integration'), null);
+});
+
 test('real frozen preflight detects account and executable drift without changing ready state', async () => {
   const f = await synthetic();
   try {
@@ -563,13 +585,8 @@ test('backend uses exact immutable descriptor environment/args and stdin; no par
   const pending = backend.run({ launch, cwd: f.cwd, model: MODEL, message, sessionId: 'expected', permissionMode: 'dontAsk', allowedTools: ['Read'], resume: false });
   assert.ok(observed, 'backend must spawn synchronously');
   assert.equal(observed.options.env, launch.env);
-  assert.equal(observed.options.shell, false);
-  let command = observed.command, args = observed.args;
-  if (process.platform === 'win32') {
-    const wrapped = JSON.parse(Buffer.from(args[args.indexOf('-LaunchBase64') + 1], 'base64'));
-    command = wrapped.command; args = wrapped.args;
-    assert.equal(wrapped.cwd, f.cwd); assert.equal(wrapped.parentPid, process.pid);
-  }
+  assert.equal(observed.options.cwd, f.cwd);
+  const { command, args } = observed;
   assert.equal(command, launch.command);
   assert.deepEqual(args.slice(0, launch.args.length), launch.args);
   for (const flag of ['--settings', '--model', '--mcp-config', '--strict-mcp-config']) assert.equal(args.filter(x => x === flag).length, 1);
@@ -620,7 +637,7 @@ for (const defaultRoot of [false, true]) test(`actual native two-turn MCP/backen
     assert.ok(!response.isError, JSON.stringify(response));
     const one = response.structuredContent;
     assert.equal(one.turn, 1); assert.equal(one.model, MODEL);
-    assert.equal(one.runtime.contract, RUNTIME_CONTRACT);
+    assert.equal(one.runtime.contract, process.platform === 'linux' ? 'native-linux-personal/2.1.322/v1' : RUNTIME_CONTRACT);
     assert.equal(one.runtime.configRootMode, defaultRoot ? 'default' : 'explicit');
     // Exact 2.1.319/2.1.322 report the base ID in structured usage for a pinned [1m]
     // launch. The saved runtime/model selector and every wire request stay exact.

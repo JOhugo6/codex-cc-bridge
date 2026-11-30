@@ -41,7 +41,8 @@ test('doctor CLI help, unknown/duplicate/missing options and private overrides r
   assert.equal(model.status, 1); assert.equal(JSON.parse(model.stderr).code, 'NATIVE_MODEL');
   assert.ok(!model.stderr.includes(SENTINEL));
   const missing = cli(['--native'], f.env);
-  assert.equal(missing.status, 1); assert.equal(JSON.parse(missing.stderr).code, 'NATIVE_ROOT');
+  assert.equal(missing.status, 1);
+  assert.equal(JSON.parse(missing.stderr).code, process.platform === 'linux' ? 'NATIVE_COMPATIBILITY' : 'NATIVE_ROOT');
 });
 test('doctor detects schema drift, not just public tool names', async t => {
   const f = profile(t);

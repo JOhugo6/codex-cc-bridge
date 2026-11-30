@@ -11,7 +11,7 @@ process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { prompt += chunk; });
 process.stdin.on('end', () => {
   if (mode === 'hang') {
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: process.platform === 'win32', stdio: 'ignore', windowsHide: true });
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true });
     fs.writeFileSync(path.join(process.cwd(), 'pids.json'), JSON.stringify([process.pid, child.pid]));
     setInterval(() => {}, 1000);
     return;

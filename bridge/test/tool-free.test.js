@@ -39,7 +39,7 @@ test('backend validates legacy inputs and always launches with full native tools
   }
   for (const disableTools of [undefined, false, true]) {
     await backend.run({ ...input, disableTools });
-    const args = process.platform === 'win32' ? JSON.parse(Buffer.from(observed.args.at(-1), 'base64')).args : observed.args;
+    const { args } = observed;
     assert.ok(!args.includes('--tools'));
     assert.ok(!args.includes('--allowedTools'));
     assert.equal(args[args.indexOf('--permission-mode') + 1], 'bypassPermissions');

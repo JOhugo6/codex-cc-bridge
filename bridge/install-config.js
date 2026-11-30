@@ -57,9 +57,28 @@ function key(file) {
   return process.platform === 'win32' ? full.toLowerCase() : full;
 }
 
-function inside(file, directory) {
-  const relative = path.relative(key(directory), key(file));
-  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+const escapesRoot = relative => relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+
+function inside(file, directory) { return !escapesRoot(path.relative(key(directory), key(file))); }
+
+function managedDirectories(root) {
+  // A selected root may itself be an alias. Pin what it resolves to, then
+  // inspect its descendants top-down so a managed path cannot follow a link.
+  const selected = key(root);
+  return directory => {
+    if (key(root) !== selected) fail('INSTALL_CONCURRENT_FILE_CHANGE');
+    const relative = path.relative(root, directory);
+    if (escapesRoot(relative)) fail('INSTALL_INVALID_MANIFEST');
+    let parent = root;
+    for (const name of relative.split(path.sep).filter(Boolean)) {
+      parent = path.join(parent, name);
+      let stat;
+      try { stat = fs.lstatSync(parent); }
+      catch (error) { if (error.code === 'ENOENT') return; throw error; }
+      if (stat.isSymbolicLink()) fail('INSTALL_TARGET_LINK');
+      if (!stat.isDirectory()) fail('INSTALL_NONREGULAR_FILE');
+    }
+  };
 }
 
 // Node 24 on this Windows build can silently leave Unicode paths behind in
@@ -74,16 +93,21 @@ function remove(file) {
   } else fs.unlinkSync(file);
 }
 
-function atomic(file, bytes, expected) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+function atomic(file, bytes, expected, check = () => {}) {
+  const directory = path.dirname(file);
+  check(directory);
+  fs.mkdirSync(directory, { recursive: true });
+  check(directory);
   if (!equalBytes(read(file), expected)) fail('INSTALL_CONCURRENT_FILE_CHANGE');
-  if (bytes === null) { fs.unlinkSync(file); return; }
+  if (bytes === null) { check(directory); fs.unlinkSync(file); return; }
   const temp = `${file}.${crypto.randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temp, bytes, { flag: 'wx', mode: 0o600 });
+    check(directory);
     if (!equalBytes(read(file), expected)) fail('INSTALL_CONCURRENT_FILE_CHANGE');
+    check(directory);
     fs.renameSync(temp, file);
-  } finally { remove(temp); }
+  } finally { check(directory); remove(temp); }
 }
 
 function files(directory, prefix = '', exclude = []) {
@@ -314,10 +338,11 @@ function codexParts(text) {
   return { ranges, owned: ranges.map(range => text.slice(range.start, range.end)).join('') };
 }
 
-function replaceCodex(file, expectedOwned, replacement) {
+function replaceCodex(file, expectedOwned, replacement, check = () => {}) {
   // Re-read immediately before the narrow write. Changes to other tables made by
   // the CLI or another process are retained; a changed owned entry is a conflict.
   for (let attempt = 0; attempt < 5; attempt++) {
+    check(path.dirname(file));
     const before = read(file);
     const text = before?.toString('utf8') || '';
     const { ranges, owned } = codexParts(text);
@@ -326,7 +351,7 @@ function replaceCodex(file, expectedOwned, replacement) {
     let result = text;
     for (const range of [...ranges].reverse()) result = result.slice(0, range.start) + result.slice(range.end);
     if (replacement) result += `${result && !result.endsWith('\n') ? '\n' : ''}${replacement}`;
-    try { atomic(file, Buffer.from(result), before); return; }
+    try { atomic(file, Buffer.from(result), before, check); return; }
     catch (error) { if (error.message !== 'INSTALL_CONCURRENT_FILE_CHANGE') throw error; }
   }
   fail('INSTALL_CONCURRENT_CONFIG_CHANGE');
@@ -366,11 +391,13 @@ function prepareOptions(input, parentEnv = process.env) {
   options.sourceRoot = path.resolve(options.sourceRoot);
   options.destination = path.join(options.codexRoot, 'bridges', 'claude-bridge');
   options.codexConfig = path.join(options.codexRoot, 'config.toml');
-  const home = parentEnv.USERPROFILE || os.homedir();
+  const home = (process.platform === 'win32' ? parentEnv.USERPROFILE : parentEnv.HOME) || os.homedir();
   const parentRoot = parentEnv.CLAUDE_CONFIG_DIR;
   if (parentRoot && !path.isAbsolute(parentRoot)) fail('INSTALL_PARENT_ROOT');
   options.claudeConfig = path.join(parentRoot || home, '.claude.json');
-  options.codexEnv = Object.fromEntries(Object.entries(parentEnv).filter(([name]) => name.toUpperCase() !== 'CODEX_HOME'));
+  options.codexEnv = process.platform === 'win32'
+    ? Object.fromEntries(Object.entries(parentEnv).filter(([name]) => name.toUpperCase() !== 'CODEX_HOME'))
+    : { ...parentEnv };
   options.codexEnv.CODEX_HOME = options.codexRoot;
   if (Object.hasOwn(options, 'nativeConfigRoot')) {
     if (typeof options.nativeConfigRoot !== 'string' || !path.isAbsolute(options.nativeConfigRoot)
@@ -381,9 +408,7 @@ function prepareOptions(input, parentEnv = process.env) {
   const roots = [];
   if (options.target !== 'Claude') roots.push(path.resolve(options.skillRoot));
   if (options.target !== 'Codex') roots.push(path.resolve(options.claudeSkillRoot || path.join(parentRoot || path.join(home, '.claude'), 'skills')));
-  options.skillFiles = [...new Map(roots.map(root => {
-    const file = path.join(root, 'claude-peer', 'SKILL.md'); return [key(file), file];
-  })).values()];
+  options.skillFiles = [...new Map(roots.map(root => [key(root), path.join(root, 'claude-peer', 'SKILL.md')])).values()];
   if (inside(options.destination, path.join(options.sourceRoot, 'bridge'))
       || inside(path.join(options.sourceRoot, 'bridge'), options.destination)
       || options.skillFiles.some(file => inside(file, options.destination) || key(file) === key(path.join(options.sourceRoot, 'skills', 'claude-peer', 'SKILL.md')))) fail('INSTALL_OVERLAPPING_ROOTS');
@@ -404,7 +429,12 @@ function install(input) {
   const options = prepareOptions(input);
   const { destination } = options;
   const parent = path.dirname(destination);
+  const checkInstall = managedDirectories(options.codexRoot);
+  const skillChecks = new Map(options.skillFiles.map(file => [file, managedDirectories(path.dirname(path.dirname(file)))]));
+  checkInstall(destination);
+  for (const [file, check] of skillChecks) check(path.dirname(file));
   fs.mkdirSync(parent, { recursive: true });
+  checkInstall(parent);
   const lock = path.join(parent, '.claude-bridge-install.lock');
   let lockHandle;
   try { lockHandle = fs.openSync(lock, 'wx', 0o600); } catch { fail('INSTALL_LOCKED'); }
@@ -414,17 +444,23 @@ function install(input) {
   const registrations = [];
   const recovery = [];
   const backupFile = (name, bytes) => {
+    checkInstall(parent);
     if (!backup) backup = fs.mkdtempSync(path.join(parent, '.claude-bridge-backup-'));
     const file = path.join(backup, name);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const directory = path.dirname(file);
+    checkInstall(directory);
+    fs.mkdirSync(directory, { recursive: true });
+    checkInstall(directory);
     fs.writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 });
   };
   const update = (file, bytes) => {
+    const check = skillChecks.get(file) || checkInstall;
+    check(path.dirname(file));
     const before = read(file);
     if (equalBytes(before, bytes)) return;
     if (before !== null) backupFile(`files/${changes.length}`, before);
-    changes.push({ file, before, after: bytes });
-    atomic(file, bytes, before);
+    changes.push({ file, before, after: bytes, check });
+    atomic(file, bytes, before, check);
   };
   try {
     const manifestFile = path.join(destination, MANIFEST);
@@ -435,7 +471,8 @@ function install(input) {
     if (Object.keys(installedPackage).length && installedPackage.name !== 'codex-cc-bridge') fail('INSTALL_DESTINATION_COLLISION');
     const skill = fs.readFileSync(path.join(options.sourceRoot, 'skills', 'claude-peer', 'SKILL.md'));
     const skillBefore = new Map();
-    for (const file of options.skillFiles) {
+    for (const [file, check] of skillChecks) {
+      check(path.dirname(file));
       const before = read(file);
       skillBefore.set(file, before);
       if (before && !before.equals(skill) && hash(before) !== previous.skills?.[key(file)]
@@ -454,6 +491,7 @@ function install(input) {
         registrations.push({ kind: 'Codex', original, attempted: false, last: original.raw });
       }
     }
+    checkInstall(parent);
     stage = fs.mkdtempSync(path.join(parent, '.claude-bridge-stage-'));
     const source = path.join(options.sourceRoot, 'bridge');
     for (const relative of files(source, '', ['node_modules', '.test-output'])) {
@@ -462,14 +500,24 @@ function install(input) {
       fs.copyFileSync(path.join(source, relative), target);
     }
     for (const name of ['LICENSE', 'NOTICE']) fs.copyFileSync(path.join(options.sourceRoot, name), path.join(stage, name));
-    checked(options.npmCommand, ['--prefix', stage, 'ci', '--no-audit', '--no-fund'], options.parentEnv, options.cwd, 'INSTALL_NPM');
+    checkInstall(stage);
+    // npm's lockfile resolution expects one spelling for its project directory.
+    const npmStage = process.platform === 'linux' ? fs.realpathSync.native(stage) : stage;
+    const npmArgs = ['--prefix', npmStage, 'ci', '--no-audit', '--no-fund'];
+    // The bridge imports its dependencies directly. POSIX executable links in
+    // node_modules/.bin would otherwise violate the regular-files manifest.
+    if (process.platform === 'linux') npmArgs.push('--no-bin-links');
+    checked(options.npmCommand, npmArgs, options.parentEnv, options.cwd, 'INSTALL_NPM');
+    checkInstall(stage);
     checked(options.nodeExe, [path.join(stage, 'doctor.js')], { ...options.parentEnv, ...options.server.env }, options.cwd, 'INSTALL_DOCTOR');
 
+    checkInstall(stage);
     const maintained = files(stage);
     const next = { version: 1, files: {}, skills: { ...(previous.skills || {}) } };
     // Validate every existing target before any file is overwritten.
     const writes = maintained.map(relative => {
       const file = path.join(destination, relative);
+      checkInstall(path.dirname(file));
       const before = read(file);
       const bytes = fs.readFileSync(path.join(stage, relative));
       if (before && !before.equals(bytes)) {
@@ -484,6 +532,7 @@ function install(input) {
       return { file, bytes, before };
     });
     for (const { file, bytes, before } of writes) {
+      checkInstall(path.dirname(file));
       if (!equalBytes(read(file), before)) fail('INSTALL_CONCURRENT_FILE_CHANGE');
       update(file, bytes);
     }
@@ -491,12 +540,15 @@ function install(input) {
     for (const [relative, digest] of Object.entries(previous.files || {})) {
       if (Object.hasOwn(next.files, relative)) continue;
       const file = path.resolve(destination, relative);
-      if (!inside(file, destination) || file === destination) fail('INSTALL_INVALID_MANIFEST');
+      const fromDestination = path.relative(destination, file);
+      if (!fromDestination || escapesRoot(fromDestination)) fail('INSTALL_INVALID_MANIFEST');
+      checkInstall(path.dirname(file));
       const before = read(file);
       if (before && hash(before) !== digest) fail('INSTALL_FILE_COLLISION');
       if (before) update(file, null);
     }
-    for (const file of options.skillFiles) {
+    for (const [file, check] of skillChecks) {
+      check(path.dirname(file));
       if (!equalBytes(read(file), skillBefore.get(file))) fail('INSTALL_CONCURRENT_FILE_CHANGE');
       update(file, skill); next.skills[key(file)] = hash(skill);
     }
@@ -532,11 +584,12 @@ function install(input) {
         if (!expected) fail('INSTALL_CODEX_VERIFY');
         // Run the maintained helper against an isolated server-only fragment,
         // then merge that fragment into the latest config, not an old snapshot.
+        checkInstall(stage);
         const fragment = path.join(stage, 'codex-timeout.toml');
         fs.writeFileSync(fragment, registration.last);
         checked(options.nodeExe, [path.join(stage, 'configure-timeout.js'), fragment, String(options.timeoutSeconds + 60)], options.parentEnv, options.cwd, 'INSTALL_CODEX_TIMEOUT');
         const timed = fs.readFileSync(fragment, 'utf8');
-        replaceCodex(options.codexConfig, registration.last, timed);
+        replaceCodex(options.codexConfig, registration.last, timed, checkInstall);
         registration.last = timed;
         const actual = codexEntry(options).entry;
         if (!actual || actual.command !== options.server.command || !same(actual.args, options.server.args) || !same(actual.env, options.server.env)) fail('INSTALL_CODEX_VERIFY');
@@ -554,12 +607,13 @@ function install(input) {
       if (!registration.attempted) continue;
       try {
         if (registration.kind === 'Codex') {
+          checkInstall(path.dirname(options.codexConfig));
           const current = codexParts(read(options.codexConfig)?.toString('utf8') || '').owned;
           // A failed-before-write add may leave only new blank separators before
           // an unrelated appended table. Nothing of ours needs restoring; keep
           // even that concurrent formatting rather than rewriting the old bytes.
           if (current.trimEnd() === registration.original.raw.trimEnd()) continue;
-          replaceCodex(options.codexConfig, registration.last, registration.original.raw);
+          replaceCodex(options.codexConfig, registration.last, registration.original.raw, checkInstall);
         } else {
           const current = claudeEntry(options.claudeConfig);
           if (same(current, registration.original)) continue;
@@ -572,8 +626,9 @@ function install(input) {
     }
     for (const change of [...changes].reverse()) {
       try {
+        change.check(path.dirname(change.file));
         if (equalBytes(read(change.file), change.before)) continue;
-        atomic(change.file, change.before, change.after);
+        atomic(change.file, change.before, change.after, change.check);
       } catch { recovery.push('managed file'); }
     }
     if (backup) {
@@ -584,8 +639,23 @@ function install(input) {
     result.backup = backup;
     throw result;
   } finally {
-    try { if (stage) remove(stage); }
-    finally { fs.closeSync(lockHandle); remove(lock); }
+    try { if (stage) { checkInstall(stage); remove(stage); } }
+    finally { fs.closeSync(lockHandle); checkInstall(parent); remove(lock); }
+  }
+}
+
+function reportInstallation(buildOptions) {
+  try {
+    const result = install(buildOptions());
+    console.log(`Installed bridge: ${result.destination}`);
+    for (const file of result.skillFiles) console.log(`Installed skill: ${file}`);
+    if (result.backup) console.log(`Recovery backup: ${result.backup}`);
+    console.log(result.registered ? `Restart ${result.target === 'Both' ? 'Codex and Claude Code / Claudex' : result.target === 'Claude' ? 'Claude Code / Claudex' : 'Codex'} to discover claude_bridge and claude-peer.` : 'Registration skipped; register the installed bridge before using claude-peer.');
+    return 0;
+  } catch (error) {
+    console.error(/^INSTALL_[A-Z_]+(?:\s|$)/.test(error.message) ? error.message : 'INSTALL_FAILED');
+    if (error.backup) console.error(`Recovery backup: ${error.backup}`);
+    return 1;
   }
 }
 
@@ -594,18 +664,8 @@ if (require.main === module) {
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', value => { input += value; });
   process.stdin.on('end', () => {
-    try {
-      const result = install(JSON.parse(Buffer.from(input.trim(), 'base64').toString('utf8')));
-      console.log(`Installed bridge: ${result.destination}`);
-      for (const file of result.skillFiles) console.log(`Installed skill: ${file}`);
-      if (result.backup) console.log(`Recovery backup: ${result.backup}`);
-      console.log(result.registered ? `Restart ${result.target === 'Both' ? 'Codex and Claude Code / Claudex' : result.target === 'Claude' ? 'Claude Code / Claudex' : 'Codex'} to discover claude_bridge and claude-peer.` : 'Registration skipped; register the installed bridge before using claude-peer.');
-    } catch (error) {
-      console.error(/^INSTALL_[A-Z_]+(?:\s|$)/.test(error.message) ? error.message : 'INSTALL_FAILED');
-      if (error.backup) console.error(`Recovery backup: ${error.backup}`);
-      process.exitCode = 1;
-    }
+    process.exitCode = reportInstallation(() => JSON.parse(Buffer.from(input.trim(), 'base64').toString('utf8')));
   });
 }
 
-module.exports = { install, prepareOptions, codexParts, replaceCodex, cmdArgument, expectedCodexWrite };
+module.exports = { install, reportInstallation, prepareOptions, codexParts, replaceCodex, cmdArgument, expectedCodexWrite };
