@@ -71,7 +71,7 @@ class ClaudeBridge {
       try {
         const runtime = this.createRuntime({ executable: this.settings.command, parentEnv,
           ...(this.settings.configRoot === undefined ? {} : { configRoot: this.settings.configRoot }) });
-        prepared = await runtime.preflight({ cwd, model: selectedModel,
+        prepared = await runtime.preflight({ cwd, model: selectedModel, ...(signal ? { signal } : {}),
           ...(st ? { expectedIdentity: st.runtime } : {}) });
       } catch (err) {
         const sanitized = safeError(err);

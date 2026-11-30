@@ -16,7 +16,7 @@ async function connectNative(f, overrides = {}) {
   const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
   const descriptor = path.join(f.root, `integration-descriptor-${randomUUID()}.json`);
   await fs.writeFile(descriptor, JSON.stringify({ root: f.root, executable: f.executable,
-    endpoint: f.deps?.endpoint || f.base.base, transportEnv: f.deps?.transportEnv }));
+    endpoint: f.deps?.endpoint || f.base.base, transportEnv: f.deps?.transportEnv, platform: f.platform }));
   const env = { ...f.parentEnv, CLAUDE_BRIDGE_COMMAND: f.executable,
     CLAUDE_BRIDGE_STATE_DIR: path.join(f.root, 'bridge-state'), CLAUDE_BRIDGE_TIMEOUT_MS: '30000',
     ...(f.globalFile === path.join(f.root, '.claude.json') ? {} : { CLAUDE_BRIDGE_CONFIG_DIR: f.config }),
@@ -82,9 +82,11 @@ async function serve(descriptorFile) {
       return syncFs.readFileSync(p, encoding);
     },
   };
-  const deps = { ...api.private.production, fs: checkedFs, syncFs: checkedSyncFs, platform: 'win32',
+  assert.equal(spec.platform, process.platform);
+  const deps = { ...api.private.production, fs: checkedFs, syncFs: checkedSyncFs, platform: spec.platform,
     homedir: () => root, ancestorBoundary: root, descriptorRoot: path.join(root, 'descriptor-fallback'),
     systemRoots: () => [path.join(root, 'Program Files', 'ClaudeCode')],
+    linuxSystemRoots: () => [path.join(root, 'Program Files', 'ClaudeCode')], isWsl: () => false,
     registry: async () => emptyRegistry(), endpoint: spec.endpoint,
     transportEnv,
   };
@@ -101,12 +103,12 @@ function backendProbe(onSpawn) {
   const loaded = new Module(filename, module);
   loaded.filename = filename; loaded.paths = Module._nodeModulePaths(path.dirname(filename));
   const original = loaded.require.bind(loaded);
-  loaded.require = name => name === 'node:child_process' ? { spawn(command, args, options) {
+  loaded.require = name => name === './process-supervisor' ? { spawnSupervised(command, args, options) {
     const child = new EventEmitter();
     child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.stdin = new PassThrough();
     child.kill = () => {};
     onSpawn({ command, args, options, child });
-    return child;
+    return { child, stop: () => child.kill(), spawnFailed: false, onClose: listener => child.on('close', listener) };
   } } : original(name);
   loaded._compile(syncFs.readFileSync(filename, 'utf8'), filename);
   return loaded.exports.ClaudeBackend;

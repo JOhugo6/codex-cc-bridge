@@ -96,3 +96,41 @@ jobs:
           $ps7 = (Get-Command pwsh -CommandType Application -ErrorAction Stop).Source
           node test/ci-supervisor-probe.js --powershell7 $ps7
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  linux-native-contract:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20.20.0', '24.12.0']
+    defaults:
+      run:
+        working-directory: bridge
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: bridge/package-lock.json
+      - name: Install locked dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Linux unit and process supervision tests
+        run: npm run test:linux:unit
+      - name: Linux installer tests using isolated profiles
+        run: npm run test:linux:installer
+      - name: Non-inference MCP doctor
+        run: npm run doctor
+      - name: Download and verify official pinned Linux x64 artifact
+        run: |
+          out="$RUNNER_TEMP/claude-native-linux-2.1.322"
+          node ci/provision-native.js --output "$out"
+          echo 'bfb3703ad5380242328459bc62ada4bde8ae7ba57c6e1eeadb9c00e08874c478  claude' | (cd "$out" && sha256sum --check --strict)
+          echo "NATIVE_CONTRACT_CLAUDE_EXE=$out/claude" >> "$GITHUB_ENV"
+      - name: Verify pinned CLI flags inside a synthetic offline profile
+        run: node test/ci-native-prerequisite.js
+      - name: Actual-native Linux tests using local synthetic services
+        run: npm run test:linux:native

@@ -18,13 +18,22 @@ const ARTIFACT = Object.freeze({
   sha256: '1e472bcfd49449e73ef76698c87f6583055aeb88dc41ca190a9c12c6791b5eea',
   size: 221637792,
 });
+// The Linux pin is from the official 2.1.322 release manifest. The Windows pin
+// remains independent so introducing the Linux gate does not change its coverage.
+const LINUX_ARTIFACT = Object.freeze({
+  version: '2.1.322', platform: 'linux-x64',
+  url: 'https://downloads.claude.ai/claude-code-releases/2.1.322/linux-x64/claude',
+  sha256: 'bfb3703ad5380242328459bc62ada4bde8ae7ba57c6e1eeadb9c00e08874c478',
+  size: 341914128,
+});
+const ARTIFACTS = new Map([[ARTIFACT.platform, ARTIFACT], [LINUX_ARTIFACT.platform, LINUX_ARTIFACT]]);
 const failure = code => Object.assign(new Error(code), { code });
 
 function validateArtifact(artifact) {
-  if (artifact.version !== '2.1.268' || artifact.platform !== 'win32-x64'
-      || artifact.url !== 'https://downloads.claude.ai/claude-code-releases/2.1.268/win32-x64/claude.exe'
+  const pinned = ARTIFACTS.get(artifact.platform);
+  if (!pinned || artifact.version !== pinned.version || artifact.url !== pinned.url
       || !/^[a-f0-9]{64}$/.test(artifact.sha256)
-      || !Number.isSafeInteger(artifact.size) || artifact.size < 1 || artifact.size > 300 * 1024 * 1024) {
+      || !Number.isSafeInteger(artifact.size) || artifact.size < 1 || artifact.size > pinned.size) {
     throw failure('PROVISION_SOURCE');
   }
 }
@@ -36,8 +45,9 @@ async function provision(output, artifact = ARTIFACT, get = https.get, timeoutMs
   if (typeof output !== 'string' || !path.isAbsolute(output) || /[\r\n\0]/.test(output)) throw failure('PROVISION_OUTPUT');
   // Reserve a new directory. Never overwrite or clean a pre-existing destination.
   await fsp.mkdir(output);
-  const partial = path.join(output, 'claude.exe.partial');
-  const executable = path.join(output, 'claude.exe');
+  const name = artifact.platform === 'win32-x64' ? 'claude.exe' : 'claude';
+  const executable = path.join(output, name);
+  const partial = `${executable}.partial`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let request;
@@ -63,11 +73,13 @@ async function provision(output, artifact = ARTIFACT, get = https.get, timeoutMs
     if (bytes !== artifact.size) throw failure('PROVISION_SIZE');
     if (hash.digest('hex') !== artifact.sha256) throw failure('PROVISION_HASH');
     // Publish only verified bytes. This helper never executes even a valid binary.
+    if (artifact.platform === 'linux-x64') await fsp.chmod(partial, 0o700);
     await fsp.rename(partial, executable);
     return { executable, version: artifact.version, sha256: artifact.sha256, bytes };
   } catch (error) {
     request?.destroy();
     await fsp.rm(output, { recursive: true, force: true });
+    if (controller.signal.aborted) throw failure('PROVISION_TIMEOUT');
     throw error;
   } finally { clearTimeout(timer); }
 }
@@ -75,15 +87,16 @@ async function provision(output, artifact = ARTIFACT, get = https.get, timeoutMs
 async function main(args = process.argv.slice(2)) {
   try {
     if (args.length !== 2 || args[0] !== '--output') throw failure('PROVISION_ARGUMENTS');
-    if (process.platform !== 'win32' || process.arch !== 'x64') throw failure('PROVISION_PLATFORM');
-    const result = await provision(args[1]);
+    const artifact = ARTIFACTS.get(`${process.platform}-${process.arch}`);
+    if (!artifact) throw failure('PROVISION_PLATFORM');
+    const result = await provision(args[1], artifact);
     process.stdout.write(JSON.stringify({ ok: true, ...result }) + '\n');
     return 0;
   } catch (error) {
-    const known = ['PROVISION_SOURCE', 'PROVISION_OUTPUT', 'PROVISION_ARGUMENTS', 'PROVISION_PLATFORM', 'PROVISION_HTTP', 'PROVISION_SIZE', 'PROVISION_HASH'];
+    const known = ['PROVISION_SOURCE', 'PROVISION_OUTPUT', 'PROVISION_ARGUMENTS', 'PROVISION_PLATFORM', 'PROVISION_HTTP', 'PROVISION_SIZE', 'PROVISION_HASH', 'PROVISION_TIMEOUT'];
     const code = known.includes(error?.code) ? error.code : 'PROVISION_FAILED';
     process.stderr.write(JSON.stringify({ ok: false, code,
-      note: 'Native coverage BLOCKED. Require the reviewed pinned HTTPS artifact, an unused absolute output directory and supported Windows x64. No executable was run; no fallback.' }) + '\n');
+      note: 'Native coverage BLOCKED. Require the reviewed pinned HTTPS artifact, an unused absolute output directory and Windows or Linux x64. No executable was run; no fallback.' }) + '\n');
     return 1;
   }
 }

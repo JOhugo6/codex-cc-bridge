@@ -1,19 +1,21 @@
 'use strict';
 
-// Native Windows adapter for Claude Code stable releases newer than 2.1.263.
+// Native platform adapter for verified Claude Code runtime contracts.
 // This is a settings/launch contract, NOT an OS sandbox or an atomic policy lock.
 const fs = require('node:fs/promises');
 const syncFs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { spawn } = require('node:child_process');
 const { fail, safeError } = require('./config');
 const { readGlobalConfigSnapshot } = require('./global-config-snapshot');
-const { isSupportedVersion, parseVersionOutput } = require('./native-version');
+const { LINUX_RELEASE, isSupportedVersion, parseVersionOutput } = require('./native-version');
 
 const RUNTIME_CONTRACT = 'native-windows-personal/2.1.263/v1';
 const TEAM_RUNTIME_CONTRACT = 'native-windows-team/304-policy-snapshot/v1';
+const LINUX_RUNTIME_CONTRACT = `native-linux-personal/${LINUX_RELEASE}/v1`;
+const LINUX_TEAM_RUNTIME_CONTRACT = 'native-linux-team/304-policy-snapshot/v1';
+const LINUX_CONTRACTS = new Set([LINUX_RUNTIME_CONTRACT, LINUX_TEAM_RUNTIME_CONTRACT]);
 const FIRST_PARTY = 'https://api.anthropic.com';
 // Only IDs exercised by this contract are admitted. Expansion requires native tests.
 const MODEL_CATALOG = Object.freeze({ opus: 'claude-opus-5[1m]', 'opus[1m]': 'claude-opus-5[1m]',
@@ -43,13 +45,17 @@ const error = (code, reason, source) => safeError(Object.assign(fail(code, {
   NATIVE_SOURCE: 'Native settings source is malformed, unreadable, or unsupported. No task submitted.',
   NATIVE_CONFLICT: 'Native routing, authentication, or dynamic policy conflicts with this runtime. No task submitted.',
   NATIVE_ROOT: 'Native profile root is unsupported. Preserve the standard root or explicitly select an existing native profile.',
-  NATIVE_PLATFORM: 'This native runtime contract supports Windows only.',
+  NATIVE_PLATFORM: 'This native runtime contract supports Windows and Linux.',
   NATIVE_COMPATIBILITY: 'Native executable requires Claude Code newer than 2.1.263 and the supported runtime flags.',
   NATIVE_AUTH: 'A saved first-party Pro, Max, or Team login is required; gateway and environment logins are unsupported.',
   NATIVE_POLICY: 'Native account policy eligibility or a fresh Team policy snapshot could not be established. No task submitted.',
   NATIVE_DIAGNOSTIC: 'Native metadata command failed or exceeded its bounds. No task submitted.',
   NATIVE_DRIFT: 'Native sources or profile identity changed before submission. Run preflight again.',
 }[code] || 'Native runtime validation failed.'), { reason: reason || (code === 'NATIVE_DRIFT' ? 'SOURCES_CHANGED' : undefined), source }));
+
+function throwIfCancelled(signal) {
+  if (signal?.aborted) throw error('CANCELLED');
+}
 
 function freeze(value) {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -99,21 +105,25 @@ const SAFE_NATIVE_ENV = new Set(`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE
   CLAUDE_CODE_DISABLE_BACKGROUND_TASKS CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY
   CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`.split(/\s+/));
 const DROP_PARENT = /^(?:CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SDK_.*|CLAUDE_AGENT_SDK_.*|CLAUDE_BRIDGE_.*|AGENT_PROXY_.*|OPENAI_.*|CODEX_.*|ANTHROPIC_.*|CLAUDE_CODE_(?:CLIENT_CERT|CLIENT_KEY|CLIENT_KEY_PASSPHRASE|OAUTH_.*)|NODE_OPTIONS|NODE_EXTRA_CA_CERTS|NODE_TLS_REJECT_UNAUTHORIZED|NODE_USE_ENV_PROXY|BUN_OPTIONS|AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|BEARER_TOKEN_BEDROCK|PROFILE|CONFIG_FILE|SHARED_CREDENTIALS_FILE|ENDPOINT_URL.*)|GOOGLE_APPLICATION_CREDENTIALS)$/;
+const LINUX_PROXY_PINS = ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
+const LINUX_INJECTION_ENV = /^(?:LD_.+|GLIBC_TUNABLES|GCONV_PATH|BASH_ENV|ENV|OPENSSL_CONF|OPENSSL_MODULES|SSL_CERT_FILE|SSL_CERT_DIR|SSLKEYLOGFILE)$/;
+const WSL_ENV = new Set(['WSL_DISTRO_NAME', 'WSL_INTEROP']);
 
-function envEntries(env) {
+function envEntries(env, caseSensitive = false) {
   if (!object(env)) throw error('NATIVE_INPUT');
   const result = {};
   for (const [key, value] of Object.entries(env)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*(?:\(x86\))?$/i.test(key) || typeof value !== 'string' || value.includes('\0')) throw error('NATIVE_INPUT');
-    const name = key.toUpperCase();
+    const name = caseSensitive ? key : key.toUpperCase();
     if (Object.hasOwn(result, name) && result[name] !== value) throw error('NATIVE_INPUT');
     result[name] = value;
   }
   return result;
 }
 
-function prohibitedEnv(name) {
+function prohibitedEnv(name, linux) {
   return ROOT_NAMES.has(name) || HOST_NAMES.test(name) || PIN_NAMES.has(name) || DROP_PARENT.test(name)
+    || linux && (LINUX_INJECTION_ENV.test(name) || WSL_ENV.has(name))
     || /^(?:ANTHROPIC_|CLAUDE_|_CLAUDE_|AGENT_PROXY_|AWS_ENDPOINT_URL)/.test(name) && !SAFE_NATIVE_ENV.has(name);
 }
 
@@ -142,7 +152,7 @@ const PERMISSION_FIELDS = new Set(`allow deny ask defaultMode additionalDirector
 
 function validateSettings(value, options) { return validateSettingsForSchema(value, options); }
 
-function validateSettingsForSchema(value, { managed = false, source = managed ? 'MANAGED_SETTINGS' : 'SETTINGS' } = {}, schema) {
+function validateSettingsForSchema(value, { managed = false, source = managed ? 'MANAGED_SETTINGS' : 'SETTINGS' } = {}, schema, linux = false) {
   if (!object(value)) throw error('NATIVE_SOURCE');
   for (const [key, val] of Object.entries(value)) {
     // Exact 2.1.319/2.1.322 ordinary boolean schema. This is a saved workflow usage-
@@ -152,12 +162,13 @@ function validateSettingsForSchema(value, { managed = false, source = managed ? 
     if (!(managed ? MANAGED_FIELDS : ORDINARY_FIELDS).has(key) && !workflowWarning) throw error('NATIVE_CONFLICT', 'SETTINGS_UNSUPPORTED_FIELD', source);
     if (workflowWarning && typeof val !== 'boolean') throw error('NATIVE_SOURCE');
     if (key === 'env') {
-      for (const name of Object.keys(envEntries(val))) {
+      for (const key of Object.keys(envEntries(val, linux))) {
+        const name = key.toUpperCase();
         // This exact name is discarded by 2.1.319/2.1.322's settings-env reader, before
         // environment application. Preserve its source bytes; never put it in
         // SAFE_NATIVE_ENV, process pins, or an outgoing process environment.
-        if (expandedSchema(schema) && name === IGNORED_SETTINGS_ENV) continue;
-        if (prohibitedEnv(name)) throw error('NATIVE_CONFLICT', 'SETTINGS_PROHIBITED_ENV', source);
+        if (expandedSchema(schema) && key === IGNORED_SETTINGS_ENV) continue;
+        if (prohibitedEnv(name, linux)) throw error('NATIVE_CONFLICT', 'SETTINGS_PROHIBITED_ENV', source);
       }
     }
     if (key === 'apiKeyHelper' && val !== '') throw error('NATIVE_CONFLICT', 'SETTINGS_AUTH_HELPER', source);
@@ -234,7 +245,7 @@ function validatePersonalCache(value, kind, schema) {
       || (value.defaults.remote_control_at_startup !== undefined && value.defaults.remote_control_at_startup !== false)) throw error('NATIVE_CONFLICT', 'POLICY_CACHE_SCHEMA', 'POLICY_CACHE');
 }
 
-function parseSettings(text, managed, mcp = false, cache, source, schema) {
+function parseSettings(text, managed, mcp = false, cache, source, schema, linux = false) {
   try {
     if (Buffer.byteLength(text) > LIMIT) throw error('NATIVE_SOURCE');
     const value = JSON.parse(text.replace(/^\uFEFF/, ''));
@@ -243,7 +254,7 @@ function parseSettings(text, managed, mcp = false, cache, source, schema) {
       if (!object(value) || !object(value.mcpServers) || Object.keys(value).some(k => k !== 'mcpServers')) throw error('NATIVE_SOURCE');
       return;
     }
-    validateSettingsForSchema(value, { managed, source }, schema);
+    validateSettingsForSchema(value, { managed, source }, schema, linux);
   } catch (e) { throw e.code === 'NATIVE_CONFLICT' ? safeError(e) : error('NATIVE_SOURCE'); }
 }
 
@@ -252,31 +263,36 @@ function cacheStamp(s) { return [s.dev, s.ino, s.mode, s.size].join(':'); }
 
 // Both registry views and both hives are inspected, including lower-priority values:
 // native merges env from admin sources even when another source wins the policy tier.
-async function registrySettings(env, execute) {
+async function registrySettings(env, execute, signal) {
   const script = `$ErrorActionPreference='Stop'; $rows=@(); foreach($h in @('LocalMachine','CurrentUser')) { foreach($v in @('Registry64','Registry32')) { $b=$null; $k=$null; try { $b=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::$h,[Microsoft.Win32.RegistryView]::$v); $k=$b.OpenSubKey('SOFTWARE\\Policies\\ClaudeCode'); $item=@{hive=$h;view=$v;present=$false}; if($k -and ($k.GetValueNames() -contains 'Settings')) { $item.present=$true; $item.kind=$k.GetValueKind('Settings').ToString(); $item.raw=$k.GetValue('Settings',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $item.value=$k.GetValue('Settings') }; $rows+=$item } finally { if($k){$k.Dispose()}; if($b){$b.Dispose()} } } }; ConvertTo-Json -InputObject $rows -Compress`;
-  const command = path.join(env.SYSTEMROOT || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
-  const r = await execute(command, ['-NoProfile', '-NonInteractive', '-Command', script], { cwd: env.SYSTEMROOT || 'C:\\Windows', env });
+  const command = path.win32.join(env.SYSTEMROOT || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const r = await execute(command, ['-NoProfile', '-NonInteractive', '-Command', script], { cwd: env.SYSTEMROOT || 'C:\\Windows', env, signal });
   try { return JSON.parse(r.stdout); } catch { throw error('NATIVE_SOURCE'); }
 }
 
 // No raw diagnostic output escapes this internal runner. No prompt is accepted here.
 // Diagnostics cannot start task tools: helpers were rejected, hooks/MCP are disabled.
-async function diagnostic(command, args, { cwd, env }) {
-  if (process.platform === 'win32') {
-    // Reuse the bridge's kill-on-owner-exit Job supervisor, including for metadata
-    // helpers. Honor the host PowerShell execution policy; never request a bypass.
-    const launch = Buffer.from(JSON.stringify({ command, args, cwd, parentPid: process.pid })).toString('base64');
-    command = path.join(env.SYSTEMROOT || env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
-    args = ['-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'windows-job-runner.ps1'), '-LaunchBase64', launch];
-  }
+async function diagnostic(command, args, { cwd, env, signal }) {
+  const { code, stdout, stderr } = await captureDiagnostic(command, args, { cwd, env, signal }, 18000);
+  if (code !== 0) throw error('NATIVE_DIAGNOSTIC');
+  return { stdout, stderr };
+}
+
+function captureDiagnostic(command, args, { cwd, env, signal }, timeoutMs) {
+  throwIfCancelled(signal);
   return new Promise((resolve, reject) => {
-    let child;
-    try { child = spawn(command, args, { cwd, env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    let run;
+    try {
+      const { spawnSupervised } = require('./process-supervisor');
+      run = spawnSupervised(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    }
     catch { reject(error('NATIVE_DIAGNOSTIC')); return; }
+    const { child } = run;
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     let stdout = '', stderr = '', bytes = 0, failed = false;
-    const stop = () => { failed = true; child.kill(); };
-    const timer = setTimeout(stop, 18000);
+    const stop = () => { failed = true; run.stop(); };
+    const timer = setTimeout(stop, timeoutMs);
+    signal?.addEventListener('abort', stop, { once: true });
     const collect = (out, b) => {
       bytes += Buffer.byteLength(b, 'utf8');
       if (bytes > LIMIT) { stdout = ''; stderr = ''; stop(); return; }
@@ -284,33 +300,86 @@ async function diagnostic(command, args, { cwd, env }) {
     };
     child.stdout.on('data', b => collect(true, b)); child.stderr.on('data', b => collect(false, b));
     child.on('error', () => { failed = true; });
-    child.on('close', code => {
+    run.onClose(code => {
       clearTimeout(timer);
-      if (failed || code !== 0) reject(error('NATIVE_DIAGNOSTIC'));
-      else resolve({ stdout, stderr });
+      signal?.removeEventListener('abort', stop);
+      if (signal?.aborted) reject(error('CANCELLED'));
+      else if (failed || code === null) reject(error('NATIVE_DIAGNOSTIC'));
+      else resolve({ code, stdout, stderr });
     });
   });
 }
 
+async function readWslRegistry(env, cwd, signal) {
+  // The pinned native build reads this HKLM value to decide whether to inherit
+  // Windows policy. A localized absence or failed interop cannot prove opt-out.
+  const result = await captureDiagnostic('/mnt/c/Windows/System32/reg.exe',
+    ['query', 'HKLM\\SOFTWARE\\Policies\\ClaudeCode', '/v', 'Settings'], { cwd, env, signal }, 5000);
+  if (result.code === 1 && !result.stdout.trim()
+      && /^ERROR: The system was unable to find the specified registry key or value\.$/i.test(result.stderr.trim())) return null;
+  if (result.code !== 0 || result.stderr.trim()) throw error('NATIVE_POLICY', 'WSL_POLICY_UNVERIFIED');
+  const lines = result.stdout.trim().split(/\r?\n/);
+  if (lines.length !== 2 || lines[0].toUpperCase() !== 'HKEY_LOCAL_MACHINE\\SOFTWARE\\POLICIES\\CLAUDECODE') throw error('NATIVE_POLICY', 'WSL_POLICY_UNVERIFIED');
+  const payload = lines[1].match(/^\s+Settings\s+REG_(?:SZ|EXPAND_SZ)\s+(.+)$/i);
+  if (!payload) throw error('NATIVE_POLICY', 'WSL_POLICY_UNVERIFIED');
+  return payload[1];
+}
+
+function assertWslPolicyDisarmed(text) {
+  let settings;
+  try { settings = JSON.parse(text.replace(/^\uFEFF/, '')); }
+  catch { throw error('NATIVE_POLICY', 'WSL_POLICY_UNVERIFIED'); }
+  if (!object(settings)) throw error('NATIVE_POLICY', 'WSL_POLICY_UNVERIFIED');
+  const flag = settings.wslInheritsWindowsSettings;
+  if (flag === true || flag === 'true') throw error('NATIVE_POLICY', 'WSL_POLICY_INHERITED');
+  if (flag !== undefined && flag !== null && flag !== false && flag !== 'false') throw error('NATIVE_POLICY', 'WSL_POLICY_UNVERIFIED');
+}
+
+function isWsl(env, { release = os.release(), versionFile = '/proc/version' } = {}) {
+  const marker = /(?:microsoft|wsl)/i;
+  if (env.WSL_DISTRO_NAME || env.WSL_INTEROP || marker.test(release)) return true;
+  try {
+    // Claude also examines the full kernel build description. A custom WSL
+    // kernel can put a marker there even when uname's release is neutral.
+    const file = syncFs.openSync(versionFile, syncFs.constants.O_RDONLY | syncFs.constants.O_NOFOLLOW | syncFs.constants.O_NONBLOCK);
+    const bytes = Buffer.alloc(4097);
+    let size = 0;
+    try {
+      if (!syncFs.fstatSync(file).isFile()) throw error('NATIVE_POLICY', 'WSL_DETECTION_UNVERIFIED');
+      while (size < bytes.length) {
+        const read = syncFs.readSync(file, bytes, size, bytes.length - size, null);
+        if (read === 0) break;
+        size += read;
+      }
+    } finally { syncFs.closeSync(file); }
+    const version = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)).trimEnd();
+    if (size === bytes.length || !/^Linux version \S+ [^\r\n\0]+$/.test(version)) throw error('NATIVE_POLICY', 'WSL_DETECTION_UNVERIFIED');
+    return marker.test(version);
+  } catch { throw error('NATIVE_POLICY', 'WSL_DETECTION_UNVERIFIED'); }
+}
+
 const production = { fs, syncFs, platform: process.platform, homedir: os.homedir, execute: diagnostic,
+  linuxSystemRoots: () => ['/etc/claude-code'],
+  isWsl,
+  wslWindowsRoot: '/mnt/c/Program Files/ClaudeCode', readWslRegistry,
   registry: registrySettings, endpoint: FIRST_PARTY, systemRoots: env => {
-    const drive = path.parse(env.SYSTEMROOT || 'C:\\Windows').root;
-    return [...new Set([path.resolve('C:/Program Files/ClaudeCode'), path.join(drive, 'Program Files/ClaudeCode'),
-      ...['PROGRAMW6432', 'PROGRAMFILES', 'PROGRAMFILES(X86)'].filter(k => env[k]).map(k => path.join(env[k], 'ClaudeCode'))])];
+    const drive = path.win32.parse(env.SYSTEMROOT || 'C:\\Windows').root;
+    return [...new Set([path.win32.resolve('C:/Program Files/ClaudeCode'), path.win32.join(drive, 'Program Files/ClaudeCode'),
+      ...['PROGRAMW6432', 'PROGRAMFILES', 'PROGRAMFILES(X86)'].filter(k => env[k]).map(k => path.win32.join(env[k], 'ClaudeCode'))])];
   } };
 
 // Record observations as sources are inspected, then check them without yielding.
 // Ancestor identity (not timestamps) detects directory/junction substitution without
 // treating normal native cache creation in a profile directory as policy drift.
-function sourceDriftReason(file) {
+function sourceDriftReason(file, executable) {
   const name = path.basename(file).toLowerCase();
   if (name === '.claude.json') return 'GLOBAL_METADATA_CHANGED';
   if (name === '.credentials.json') return 'CREDENTIAL_METADATA_CHANGED';
-  if (name.endsWith('.exe')) return 'EXECUTABLE_CHANGED';
+  if (file === executable || name.endsWith('.exe')) return 'EXECUTABLE_CHANGED';
   return 'SETTINGS_CHANGED';
 }
 
-function createSourceLedger(deps) {
+function createSourceLedger(deps, executable) {
   const sources = new Map(), ancestors = new Map(), inventories = new Map(), touchedCaches = new Set(), globals = new Set();
   const stamp = (s, file) => {
     if (globals.has(file)) return readGlobalConfigSnapshot(file, deps.syncFs);
@@ -344,7 +413,7 @@ function createSourceLedger(deps) {
     record(file, value, nativeTouch = false) {
       if (nativeTouch) touchedCaches.add(file);
       const current = stamp(value, file);
-      if (sources.has(file) && sources.get(file) !== current) throw error('NATIVE_DRIFT', sourceDriftReason(file));
+      if (sources.has(file) && sources.get(file) !== current) throw error('NATIVE_DRIFT', sourceDriftReason(file, executable));
       sources.set(file, current);
     },
     global(file) {
@@ -362,7 +431,7 @@ function createSourceLedger(deps) {
         if (directoryStamp(stat(dir)) !== expected) throw error('NATIVE_DRIFT');
       }
       for (const [file, expected] of sources) {
-        if (stamp(stat(file), file) !== expected) throw error('NATIVE_DRIFT', sourceDriftReason(file));
+        if (stamp(stat(file), file) !== expected) throw error('NATIVE_DRIFT', sourceDriftReason(file, executable));
       }
       for (const [dir, expected] of inventories) {
         let names;
@@ -373,8 +442,10 @@ function createSourceLedger(deps) {
   };
 }
 
-async function inspectSources(context, deps, { includeGlobal = true, ledger = createSourceLedger(deps) } = {}) {
-  const { cwd, configRoot, home, appdata, environment, command } = context;
+async function inspectSources(context, deps, { includeGlobal = true, ledger = createSourceLedger(deps, context.command) } = {}) {
+  const { cwd, configRoot, home, authStore, environment, command, signal } = context;
+  throwIfCancelled(signal);
+  const linux = deps.platform === 'linux';
   const entries = [];
   async function stat(file, nativeTouch = false) {
     ledger.parents(file);
@@ -384,7 +455,7 @@ async function inspectSources(context, deps, { includeGlobal = true, ledger = cr
     ledger.record(file, value, nativeTouch);
     return value;
   }
-  async function regular(file, { managed = false, mcp = false, presenceOnly = false, stampOnly = false, cache, source, conflictReason } = {}) {
+  async function regular(file, { managed = false, mcp = false, presenceOnly = false, stampOnly = false, cache, source, conflictReason, wslPolicy = false } = {}) {
     const nativeTouch = cache === 'policy-limits.json';
     const s = await stat(file, nativeTouch);
     if (!s) {
@@ -397,10 +468,11 @@ async function inspectSources(context, deps, { includeGlobal = true, ledger = cr
     if (s.size > LIMIT) throw error('NATIVE_SOURCE');
     let text;
     try { text = await deps.fs.readFile(file, 'utf8'); } catch { throw error('NATIVE_SOURCE'); }
-    parseSettings(text, managed, mcp, cache, source, context.sourceSchema);
+    if (wslPolicy) assertWslPolicyDisarmed(text);
+    else parseSettings(text, managed, mcp, cache, source, context.sourceSchema, linux);
     const after = await stat(file, nativeTouch);
     const sourceStamp = nativeTouch ? cacheStamp : statStamp;
-    if (!after || sourceStamp(s) !== sourceStamp(after)) throw error('NATIVE_DRIFT', sourceDriftReason(file));
+    if (!after || sourceStamp(s) !== sourceStamp(after)) throw error('NATIVE_DRIFT', sourceDriftReason(file, command));
     entries.push([file, sourceStamp(s), hash(text)]);
   }
   async function directory(dir, rejectPresence = false) {
@@ -424,8 +496,8 @@ async function inspectSources(context, deps, { includeGlobal = true, ledger = cr
   }
   await regular(path.join(configRoot, '.credentials.json'), { stampOnly: true });
   for (const name of ['remote-settings.json', 'policy-limits.json']) await regular(path.join(configRoot, name), { cache: name });
-  await directory(path.join(appdata, 'Anthropic'), true);
-  await directory(path.join(home, '.config/anthropic'), true);
+  await directory(authStore, true);
+  if (!linux) await directory(path.join(home, '.config/anthropic'), true);
   await regular(path.join(configRoot, 'settings.json'), { source: 'USER_SETTINGS' });
   await regular(path.join(configRoot, 'settings.local.json'), { source: 'USER_SETTINGS' });
   // The legacy global config can contain credentials; unsupported rather than parsed.
@@ -438,7 +510,8 @@ async function inspectSources(context, deps, { includeGlobal = true, ledger = cr
     await regular(path.join(dir, '.mcp.json'), { mcp: true });
     if (dir === (deps.ancestorBoundary || path.parse(dir).root)) break;
   }
-  for (const root of deps.systemRoots(environment)) {
+  const roots = linux ? deps.linuxSystemRoots(environment) : deps.systemRoots(environment);
+  for (const root of roots) {
     await regular(path.join(root, 'managed-settings.json'), { managed: true, source: 'MANAGED_SETTINGS' });
     const dropins = path.join(root, 'managed-settings.d');
     for (const name of await directory(dropins)) {
@@ -451,34 +524,62 @@ async function inspectSources(context, deps, { includeGlobal = true, ledger = cr
     await regular(path.join(deps.descriptorRoot || path.resolve(path.parse(cwd).root, 'home/claude/.claude/remote'), name),
       { presenceOnly: true, conflictReason: 'DESCRIPTOR_AUTH_PRESENT', source: 'DESCRIPTOR_AUTH' });
   }
-  let rows;
-  try { rows = await deps.registry(environment, deps.execute); } catch { throw error('NATIVE_SOURCE'); }
-  const expected = new Set(['LocalMachine/Registry64', 'LocalMachine/Registry32', 'CurrentUser/Registry64', 'CurrentUser/Registry32']);
-  if (!Array.isArray(rows) || rows.length !== 4) throw error('NATIVE_SOURCE');
-  for (const row of rows) {
-    const id = `${row.hive}/${row.view}`;
-    if (!expected.delete(id) || typeof row.present !== 'boolean') throw error('NATIVE_SOURCE');
-    if (row.present) {
-      if (!['String', 'ExpandString'].includes(row.kind) || typeof row.raw !== 'string' || typeof row.value !== 'string') throw error('NATIVE_SOURCE');
-      parseSettings(row.raw, true, false, undefined, 'MANAGED_REGISTRY', context.sourceSchema);
-      parseSettings(row.value, true, false, undefined, 'MANAGED_REGISTRY', context.sourceSchema);
+  if (context.wsl) {
+    try {
+      const root = deps.wslWindowsRoot;
+      await regular(path.join(root, 'managed-settings.json'), { wslPolicy: true });
+      const dropins = path.join(root, 'managed-settings.d');
+      for (const name of await directory(dropins)) {
+        if (!name.startsWith('.') && name.endsWith('.json')) await regular(path.join(dropins, name), { wslPolicy: true });
+      }
+      throwIfCancelled(signal);
+      // HKCU can only join the chain after an administrator opts in. When the
+      // chain is armed, the adapter refuses the launch before reading HKCU.
+      const policy = await deps.readWslRegistry(environment, cwd, signal);
+      if (policy !== null) assertWslPolicyDisarmed(policy);
+      entries.push(['wsl-hklm-policy', policy === null ? 'absent' : hash(policy)]);
+    } catch (e) {
+      throwIfCancelled(signal);
+      if (e.code === 'NATIVE_POLICY' || e.code === 'NATIVE_DRIFT') throw e;
+      throw error('NATIVE_POLICY', 'WSL_POLICY_UNVERIFIED');
     }
-    entries.push([id, row.present ? hash(JSON.stringify([row.kind, row.raw, row.value])) : 'absent']);
+  }
+  if (!linux) {
+    let rows;
+    throwIfCancelled(signal);
+    try { rows = await deps.registry(environment, deps.execute, signal); }
+    catch { throwIfCancelled(signal); throw error('NATIVE_SOURCE'); }
+    const expected = new Set(['LocalMachine/Registry64', 'LocalMachine/Registry32', 'CurrentUser/Registry64', 'CurrentUser/Registry32']);
+    if (!Array.isArray(rows) || rows.length !== 4) throw error('NATIVE_SOURCE');
+    for (const row of rows) {
+      const id = `${row.hive}/${row.view}`;
+      if (!expected.delete(id) || typeof row.present !== 'boolean') throw error('NATIVE_SOURCE');
+      if (row.present) {
+        if (!['String', 'ExpandString'].includes(row.kind) || typeof row.raw !== 'string' || typeof row.value !== 'string') throw error('NATIVE_SOURCE');
+        parseSettings(row.raw, true, false, undefined, 'MANAGED_REGISTRY', context.sourceSchema);
+        parseSettings(row.value, true, false, undefined, 'MANAGED_REGISTRY', context.sourceSchema);
+      }
+      entries.push([id, row.present ? hash(JSON.stringify([row.kind, row.raw, row.value])) : 'absent']);
+    }
   }
   await regular(command, { stampOnly: true });
+  throwIfCancelled(signal);
   ledger.revalidate();
   return hash(JSON.stringify(entries));
 }
 
 function preparedEnvironment(parent, context, deps, canonicalModel, metadataOnly = false) {
   const env = {};
-  for (const [name, value] of Object.entries(parent)) {
+  const linux = deps.platform === 'linux';
+  for (const [key, value] of Object.entries(parent)) {
+    const name = key.toUpperCase();
     if (HOST_NAMES.test(name) && value !== '' && !(FALSE_PINS.includes(name) && value === '0')) throw error('NATIVE_CONFLICT', 'PARENT_ENV_CONFLICT', 'PARENT_ENV');
-    if (PIN_NAMES.has(name) || DROP_PARENT.test(name)) continue;
+    if (PIN_NAMES.has(name) || DROP_PARENT.test(name) || linux && LINUX_INJECTION_ENV.test(name)) continue;
     if (/^(?:CLAUDE_|_CLAUDE_)/.test(name) && !SAFE_NATIVE_ENV.has(name) && !ROOT_NAMES.has(name)) throw error('NATIVE_CONFLICT', 'PARENT_ENV_CONFLICT', 'PARENT_ENV');
-    env[name] = value;
+    env[key] = value;
   }
   const pins = Object.fromEntries(EMPTY_PINS.map(k => [k, '']));
+  if (linux) for (const name of LINUX_PROXY_PINS) pins[name] = '';
   // Explicit FALSE, not the host-managed-provider mode (which disables saved login).
   // This prevents an ordinary hot-reloaded env from enabling that mode.
   for (const name of FALSE_PINS) pins[name] = '0';
@@ -496,12 +597,17 @@ function preparedEnvironment(parent, context, deps, canonicalModel, metadataOnly
     pins.DISABLE_GROWTHBOOK = '1';
   }
   pins.ANTHROPIC_BASE_URL = deps.endpoint;
-  pins.ANTHROPIC_CONFIG_DIR = path.join(context.appdata, 'Anthropic');
+  pins.ANTHROPIC_CONFIG_DIR = context.authStore;
   pins.CLAUDE_SECURESTORAGE_CONFIG_DIR = context.configRootMode === 'default' ? '' : context.nativeConfigRoot;
   // Do NOT set CLAUDE_CONFIG_DIR to ~/.claude for default mode: that moves .claude.json
   // from the user's home into ~/.claude, changing native login/trust/config identity.
   if (context.configRootMode === 'explicit') pins.CLAUDE_CONFIG_DIR = context.nativeConfigRoot;
-  for (const name of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SYSTEMROOT', 'WINDIR', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432']) if (parent[name]) pins[name] = parent[name];
+  if (linux) {
+    pins.HOME = context.home;
+    if (parent.XDG_CONFIG_HOME) pins.XDG_CONFIG_HOME = parent.XDG_CONFIG_HOME;
+  } else {
+    for (const name of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SYSTEMROOT', 'WINDIR', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432']) if (parent[name]) pins[name] = parent[name];
+  }
   Object.assign(env, pins);
   // Private injected proxy is only used by disposable native tests. There is no env/MCP switch.
   if (deps.transportEnv) Object.assign(env, deps.transportEnv);
@@ -555,7 +661,10 @@ function teamPolicyStatus(result) {
 }
 
 function validateIdentity(identity) {
-  if (!object(identity) || ![RUNTIME_CONTRACT, TEAM_RUNTIME_CONTRACT].includes(identity.contract) || !isSupportedVersion(identity.version)
+  if (!object(identity)) throw error('NATIVE_INPUT');
+  const contractVersion = LINUX_CONTRACTS.has(identity.contract) ? identity.version === LINUX_RELEASE
+    : [RUNTIME_CONTRACT, TEAM_RUNTIME_CONTRACT].includes(identity.contract) && isSupportedVersion(identity.version);
+  if (!contractVersion
       || resolveModel(identity.model) !== identity.model || !['default', 'explicit'].includes(identity.configRootMode)
       || !['executable', 'configRoot', 'home', 'cwd'].every(k => typeof identity[k] === 'string' && path.isAbsolute(identity[k]))
       || (identity.configRootMode === 'default' ? identity.nativeConfigRoot !== null : typeof identity.nativeConfigRoot !== 'string' || !path.isAbsolute(identity.nativeConfigRoot))
@@ -567,39 +676,52 @@ function validateIdentity(identity) {
 // fixture; production exports do not expose an endpoint, runner, fs or registry override.
 function createRuntime(options, deps) {
   if (!object(options) || Object.keys(options).some(k => !['executable', 'configRoot', 'parentEnv', 'model'].includes(k))) throw error('NATIVE_INPUT');
-  if (deps.platform !== 'win32') throw error('NATIVE_PLATFORM');
-  const parent = envEntries(options.parentEnv === undefined ? process.env : options.parentEnv);
+  const linux = deps.platform === 'linux';
+  if (!linux && deps.platform !== 'win32') throw error('NATIVE_PLATFORM');
+  const parent = envEntries(options.parentEnv === undefined ? process.env : options.parentEnv, linux);
   if (['ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID'].some(k => parent[k])) throw error('NATIVE_CONFLICT', 'AUTH_PROFILE_CONFLICT', 'PARENT_ENV');
   const configuredModel = options.model;
   resolveModel(undefined, configuredModel);
-  if (typeof options.executable !== 'string' || !path.isAbsolute(options.executable) || !/\.exe$/i.test(options.executable)) throw error('NATIVE_INPUT');
+  if (typeof options.executable !== 'string'
+      || (linux ? options.executable !== 'claude' && !path.isAbsolute(options.executable)
+        : !path.isAbsolute(options.executable) || !/\.exe$/i.test(options.executable))) throw error('NATIVE_INPUT');
   const executable = options.executable;
   const explicitRoot = options.configRoot;
   if (explicitRoot === undefined && Object.hasOwn(parent, 'CLAUDE_CONFIG_DIR')) throw error('NATIVE_ROOT');
-  if (parent.XDG_CONFIG_HOME !== undefined) throw error('NATIVE_ROOT');
-  const home = parent.USERPROFILE || parent.HOME || deps.homedir();
-  const appdata = parent.APPDATA || path.join(home, 'AppData/Roaming');
+  if (parent.XDG_CONFIG_HOME !== undefined && (!linux || !path.isAbsolute(parent.XDG_CONFIG_HOME))) throw error('NATIVE_ROOT');
+  const home = (linux ? undefined : parent.USERPROFILE) || parent.HOME || deps.homedir();
+  const authHome = linux ? parent.XDG_CONFIG_HOME || path.join(home, '.config') : parent.APPDATA || path.join(home, 'AppData/Roaming');
+  const authStore = path.join(authHome, linux ? 'anthropic' : 'Anthropic');
   const configRoot = explicitRoot === undefined ? path.join(home, '.claude') : explicitRoot;
   // A nested native MCP process inherits our exact storage pins. Accept only
   // those compatible values, never an alternative auth/profile root.
-  if (parent.ANTHROPIC_CONFIG_DIR !== undefined && parent.ANTHROPIC_CONFIG_DIR !== path.join(appdata, 'Anthropic')) throw error('NATIVE_ROOT');
+  if (parent.ANTHROPIC_CONFIG_DIR !== undefined && parent.ANTHROPIC_CONFIG_DIR !== authStore) throw error('NATIVE_ROOT');
   if (parent.CLAUDE_SECURESTORAGE_CONFIG_DIR !== undefined && parent.CLAUDE_SECURESTORAGE_CONFIG_DIR !== (explicitRoot === undefined ? '' : explicitRoot)) throw error('NATIVE_ROOT');
-  if (![home, appdata, configRoot].every(p => typeof p === 'string' && path.isAbsolute(p))) throw error('NATIVE_ROOT');
-  if (parent.HOME && parent.USERPROFILE && path.resolve(parent.HOME) !== path.resolve(parent.USERPROFILE)) throw error('NATIVE_ROOT');
+  if (![home, authHome, configRoot].every(p => typeof p === 'string' && path.isAbsolute(p))) throw error('NATIVE_ROOT');
+  if (!linux && parent.HOME && parent.USERPROFILE && path.resolve(parent.HOME) !== path.resolve(parent.USERPROFILE)) throw error('NATIVE_ROOT');
 
   return Object.freeze({
     async preflight(input) {
-      if (!object(input) || Object.keys(input).some(k => !['cwd', 'model', 'expectedIdentity'].includes(k))
-          || typeof input.cwd !== 'string' || !path.isAbsolute(input.cwd)) throw error('NATIVE_INPUT');
-      const cwd = input.cwd;
+      if (!object(input) || Object.keys(input).some(k => !['cwd', 'model', 'expectedIdentity', 'signal'].includes(k))
+          || typeof input.cwd !== 'string' || !path.isAbsolute(input.cwd)
+          || input.signal !== undefined && !(input.signal instanceof AbortSignal)) throw error('NATIVE_INPUT');
+      const { cwd, signal } = input;
+      throwIfCancelled(signal);
       const model = resolveModel(input.model, configuredModel);
       const expected = input.expectedIdentity === undefined ? undefined : JSON.parse(JSON.stringify(input.expectedIdentity));
       if (expected) validateIdentity(expected);
+      let linuxCommand;
+      if (linux) {
+        try { linuxCommand = require('./linux-executable').resolveLinuxExecutable(executable, { home, path: parent.PATH }); }
+        catch { throw error('NATIVE_COMPATIBILITY', 'LINUX_EXECUTABLE'); }
+      }
+      const wsl = linux && deps.isWsl(parent);
       let context;
       try {
         for (const dir of [home, configRoot, cwd]) if (!(await deps.fs.stat(dir)).isDirectory()) throw error('NATIVE_ROOT');
-        context = { command: await deps.fs.realpath(executable), configRoot: await deps.fs.realpath(configRoot),
-          home: await deps.fs.realpath(home), appdata: path.resolve(appdata), cwd: await deps.fs.realpath(cwd),
+        context = { command: linuxCommand || await deps.fs.realpath(executable), configRoot: await deps.fs.realpath(configRoot),
+          home: await deps.fs.realpath(home), authStore: linux ? authStore : path.resolve(authStore), cwd: await deps.fs.realpath(cwd),
+          wsl, signal,
           configRootMode: explicitRoot === undefined ? 'default' : 'explicit',
           // Native Credential Manager namespaces hash the explicit string, not its
           // realpath. Preserve spelling/slashes as well as default-vs-explicit mode.
@@ -610,7 +732,8 @@ function createRuntime(options, deps) {
         // pins. Fail closed; never fix that split by changing the auth namespace.
         if (context.configRoot !== context.configRoot.normalize('NFC')) throw error('NATIVE_ROOT');
         // Do not silently canonicalize a symlinked profile into a different native identity.
-        if (path.resolve(configRoot).toLowerCase() !== context.configRoot.toLowerCase()) throw error('NATIVE_ROOT');
+        if (linux ? path.resolve(configRoot) !== context.configRoot || path.resolve(home) !== context.home
+          : path.resolve(configRoot).toLowerCase() !== context.configRoot.toLowerCase()) throw error('NATIVE_ROOT');
         const globalConfig = await deps.fs.lstat(path.join(context.configRootMode === 'default' ? context.home : context.configRoot, '.claude.json'));
         if (!globalConfig.isFile() || globalConfig.isSymbolicLink()) throw error('NATIVE_ROOT');
         context.executableFingerprint = hash(statStamp(await deps.fs.stat(context.command)));
@@ -620,22 +743,25 @@ function createRuntime(options, deps) {
       context.environment = prepared.env;
       const args = freeze(['--model', model, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--settings', JSON.stringify(prepared.guard)]);
       const execute = async suffix => {
+        throwIfCancelled(signal);
         try {
-          const r = await deps.execute(context.command, [...args, ...suffix], { cwd: context.cwd, env: { ...prepared.env } });
+          const r = await deps.execute(context.command, [...args, ...suffix], { cwd: context.cwd, env: { ...prepared.env }, signal });
+          throwIfCancelled(signal);
           if (!object(r) || typeof r.stdout !== 'string' || typeof r.stderr !== 'string'
               || Buffer.byteLength(r.stdout) + Buffer.byteLength(r.stderr) > LIMIT) throw error('NATIVE_DIAGNOSTIC');
           return r;
-        } catch { throw error('NATIVE_DIAGNOSTIC'); }
+        } catch { throwIfCancelled(signal); throw error('NATIVE_DIAGNOSTIC'); }
       };
       // Baseline every protected source BEFORE any native metadata can mutate it.
       // This provisional structural validation can authorize ONLY --version with
       // the non-inference hooks/MCP/auth/routing guards above. Malformed records,
       // active policy states and all other unsupported inputs still fail here.
       context.sourceSchema = VERSION_PROBE_SCHEMA;
-      const launchLedger = createSourceLedger(deps);
+      const launchLedger = createSourceLedger(deps, context.command);
       const launchSources = await inspectSources(context, deps, { ledger: launchLedger });
       const version = parseVersionOutput((await execute(['--version'])).stdout);
       if (!version) throw error('NATIVE_COMPATIBILITY');
+      if (linux && version !== LINUX_RELEASE) throw error('NATIVE_COMPATIBILITY', 'LINUX_VERSION_UNVERIFIED');
       context.sourceSchema = version === '2.1.319' ? NATIVE_319_SCHEMA
         : version === '2.1.322' ? NATIVE_322_SCHEMA : undefined;
       launchLedger.revalidate();
@@ -649,6 +775,8 @@ function createRuntime(options, deps) {
         const r = await execute(['auth', 'status', '--json']);
         let value;
         try { value = JSON.parse(r.stdout); } catch { throw error('NATIVE_AUTH'); }
+        if (linux && (typeof value?.configDirectory !== 'string' || !path.isAbsolute(value.configDirectory)
+            || path.resolve(value.configDirectory) !== context.configRoot)) throw error('NATIVE_AUTH');
         const fingerprint = accountFingerprint(value, context);
         context.teamPolicy = value.subscriptionType === 'team';
         return fingerprint;
@@ -658,7 +786,7 @@ function createRuntime(options, deps) {
         if (context.teamPolicy) {
           // Validate and baseline existing cache bytes before each metadata child;
           // no missing-cache warmup or mutation retry is silently authorized.
-          const policyLedger = createSourceLedger(deps);
+          const policyLedger = createSourceLedger(deps, context.command);
           const before = await inspectSources(context, deps, { ledger: policyLedger });
           const result = await execute(['--debug-to-stderr', 'doctor']);
           // Preserve the source-specific refusal instead of losing it in the
@@ -682,7 +810,9 @@ function createRuntime(options, deps) {
       if (await auth() !== fingerprint) throw error('NATIVE_DRIFT', 'ACCOUNT_CHANGED');
       launchLedger.revalidate();
       if (await inspectSources(context, deps) !== launchSources) throw error('NATIVE_DRIFT');
-      const identity = freeze({ contract: context.teamPolicy ? TEAM_RUNTIME_CONTRACT : RUNTIME_CONTRACT, version, executable: context.command,
+      const personalContract = linux ? LINUX_RUNTIME_CONTRACT : RUNTIME_CONTRACT;
+      const teamContract = linux ? LINUX_TEAM_RUNTIME_CONTRACT : TEAM_RUNTIME_CONTRACT;
+      const identity = freeze({ contract: context.teamPolicy ? teamContract : personalContract, version, executable: context.command,
         model, configRoot: context.configRoot, configRootMode: context.configRootMode, nativeConfigRoot: context.nativeConfigRoot,
         home: context.home, cwd: context.cwd, executableFingerprint: context.executableFingerprint, accountFingerprint: fingerprint });
       if (expected) {
@@ -691,6 +821,7 @@ function createRuntime(options, deps) {
         if (identity.accountFingerprint !== expected.accountFingerprint) throw error('NATIVE_DRIFT', 'SAVED_ACCOUNT_CHANGED');
       }
       async function recheck() {
+        throwIfCancelled(signal);
         launchLedger.revalidate();
         if (await inspectSources(context, deps) !== launchSources) throw error('NATIVE_DRIFT');
         if (await auth() !== fingerprint) throw error('NATIVE_DRIFT', 'ACCOUNT_CHANGED');
@@ -714,6 +845,7 @@ function createRuntime(options, deps) {
         launch: { value: async submit => {
           if (typeof submit !== 'function') throw error('NATIVE_INPUT');
           await recheck();
+          throwIfCancelled(signal);
           const launchArgs = ['--model', model, '--settings', JSON.stringify(taskPrepared.guard)];
           const descriptor = freeze({ command: context.command, args: launchArgs, cwd: context.cwd,
             env: { ...taskPrepared.env }, shell: false, windowsHide: true });

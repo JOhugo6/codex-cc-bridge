@@ -1,6 +1,7 @@
 'use strict';
 const path = require('node:path');
 const os = require('node:os');
+const { LINUX_RELEASE } = require('./native-version');
 
 function fail(code, message) {
   return Object.assign(new Error(message), { code });
@@ -37,7 +38,7 @@ function safeError(err) {
     NATIVE_SOURCE: 'Native settings source is malformed, unreadable, or unsupported.',
     NATIVE_CONFLICT: 'Native routing, authentication, or dynamic policy conflicts with this runtime.',
     NATIVE_ROOT: 'Native profile root is unsupported. Preserve the standard root or explicitly select an existing native profile.',
-    NATIVE_PLATFORM: 'This native runtime contract supports Windows only.',
+    NATIVE_PLATFORM: 'This native runtime contract supports Windows and Linux.',
     NATIVE_COMPATIBILITY: 'Native executable requires Claude Code newer than 2.1.263 and the supported runtime flags.',
     NATIVE_AUTH: 'A saved first-party Pro, Max, or Team Claude login is required.',
     NATIVE_POLICY: 'Native account policy could not be verified or is incompatible with this runtime.',
@@ -66,6 +67,13 @@ function safeError(err) {
       POLICY_FAILED: 'Native policy refresh reported a failure or changed policy; a stable cached snapshot was not attested. No task submitted.',
       POLICY_UNATTESTED: 'Native policy refresh did not provide exactly one 304 freshness and cache-adoption confirmation for both Team caches. No task submitted.',
       POLICY_CACHE_MISSING: 'A required Team policy cache is missing. No task submitted.',
+      WSL_DETECTION_UNVERIFIED: 'The Linux kernel metadata could not establish whether Windows policy applies. Check access to /proc/version. No task submitted.',
+      WSL_POLICY_UNVERIFIED: 'The Windows administrator policy for this WSL distribution could not be verified. Inspect the inherited policy without changing it. No task submitted.',
+      WSL_POLICY_INHERITED: 'This WSL distribution inherits Windows administrator policy. The bridge cannot verify that policy for a Linux launch. No task submitted.',
+    },
+    NATIVE_COMPATIBILITY: {
+      LINUX_EXECUTABLE: 'A native Linux x64 Claude Code executable is required. Configure its absolute path or put claude on PATH.',
+      LINUX_VERSION_UNVERIFIED: `The verified Linux native runtime requires Claude Code ${LINUX_RELEASE}.`,
     },
     NATIVE_DRIFT: {
       SAVED_ACCOUNT_CHANGED: 'The saved conversation account fingerprint differs from the current native login metadata. Verify the intended account and organization. Restore the original login to continue, or use a new conversation_id only for an intended identity change. No task submitted.',
@@ -127,7 +135,7 @@ function config(env = process.env) {
     allowedTools = validateAllowedTools(JSON.parse(env.CLAUDE_BRIDGE_ALLOWED_TOOLS || '[]'));
   } catch { throw fail('INVALID_CONFIG', 'CLAUDE_BRIDGE_ALLOWED_TOOLS must be a JSON array of tool rules.'); }
   // Configuration is pure: status/replay must work with no executable or login.
-  const home = env.USERPROFILE || env.HOME || os.homedir();
+  const home = (process.platform === 'win32' ? env.USERPROFILE : undefined) || env.HOME || os.homedir();
   return {
     command: env.CLAUDE_BRIDGE_COMMAND || (process.platform === 'win32' ? path.join(home, '.local', 'bin', 'claude.exe') : 'claude'),
     stateDir: path.resolve(env.CLAUDE_BRIDGE_STATE_DIR || path.join(env.CODEX_HOME || path.join(home, '.codex'), 'state', 'claude-bridge')),

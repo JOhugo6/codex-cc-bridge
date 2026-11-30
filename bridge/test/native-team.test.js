@@ -31,7 +31,7 @@ test('actual native Team saved login attests both caches over local TLS and enfo
   });
   const remoteBefore = await fs.readFile(path.join(f.config, 'remote-settings.json'), 'utf8');
   const p = await f.runtime().preflight({ cwd: f.project });
-  assert.equal(p.identity.contract, 'native-windows-team/304-policy-snapshot/v1');
+  assert.equal(p.identity.contract, `native-${process.platform === 'linux' ? 'linux' : 'windows'}-team/304-policy-snapshot/v1`);
   assert.equal(inference({ base: tls }).length, 0);
   const result = await p.launch(l => f.runPrepared(l));
   assert.equal(result.code, 0);
